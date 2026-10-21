@@ -1,0 +1,169 @@
+{
+  "teams": [
+    {
+      "name": "Engineering",
+      "channels": [
+        {
+          "name": "Generale",
+          "messages": [
+            {
+              "id": "eng-gen-1",
+              "from": "Giulia Rossi",
+              "date": "2026-09-02T09:12:00Z",
+              "text": "Ciao a tutti, da lunedì Luca Ferri entra nel team piattaforma e prende in carico la pipeline CI/CD su GitLab. Luca arriva dal team di Davide Conti dove lavorava al Digital Twin per Idrotec.",
+              "replies": [
+                { "from": "Luca Ferri", "date": "2026-09-02T09:30:00Z", "text": "Grazie Giulia! Settimana prossima faccio un giro con Marco Bianchi per capire lo stato del cluster Kubernetes." },
+                { "from": "Marco Bianchi", "date": "2026-09-02T10:05:00Z", "text": "Perfetto. Ti preparo un accesso al cluster AKS di staging e la documentazione su Terraform." }
+              ]
+            },
+            {
+              "id": "eng-gen-2",
+              "from": "Giulia Rossi",
+              "date": "2026-09-18T14:00:00Z",
+              "text": "Decisione presa nel comitato architetturale: tutti i nuovi servizi backend saranno scritti in Python con FastAPI, PostgreSQL come database standard. Node.js resta solo per i frontend e i tool interni. Le linee guida sono nel documento 'Architecture Guidelines v3' su SharePoint.",
+              "replies": [
+                { "from": "Sara Esposito", "date": "2026-09-18T14:20:00Z", "text": "E per i servizi Java esistenti del modulo MES? Li migriamo?" },
+                { "from": "Giulia Rossi", "date": "2026-09-18T14:35:00Z", "text": "No, il MES resta in Java/Spring Boot fino al 2027. Si migra solo quando si tocca qualcosa di grosso." }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Piattaforma",
+          "messages": [
+            {
+              "id": "eng-plat-1",
+              "from": "Marco Bianchi",
+              "date": "2026-09-08T08:45:00Z",
+              "text": "Stanotte il cluster AKS di produzione ha avuto un problema di memoria sui nodi del pool 'data'. Causa: il servizio di ingestion OPC UA del progetto Atlas non rilasciava le connessioni. Ho alzato i limiti temporaneamente.",
+              "replies": [
+                { "from": "Luca Ferri", "date": "2026-09-08T09:10:00Z", "text": "Aggiungo un alert su Grafana per la memoria per pod, così lo becchiamo prima. Prometheus ha già le metriche." },
+                { "from": "Andrea Galli", "date": "2026-09-08T09:40:00Z", "text": "Il bug è nostro, è nel connettore OPC UA. Fix in review, lo rilascio oggi pomeriggio." }
+              ]
+            },
+            {
+              "id": "eng-plat-2",
+              "from": "Luca Ferri",
+              "date": "2026-09-25T16:00:00Z",
+              "text": "Migrazione da Jenkins a GitLab CI completata per 14 repository su 20. Restano i repo del MES e quelli legacy di Davide. Proposta: usiamo ArgoCD per il deploy su Kubernetes al posto degli script Helm manuali.",
+              "replies": [
+                { "from": "Marco Bianchi", "date": "2026-09-25T16:30:00Z", "text": "D'accordo su ArgoCD, l'avevamo già valutato l'anno scorso. Faccio un POC sul cluster di staging." },
+                { "from": "Giulia Rossi", "date": "2026-09-26T08:15:00Z", "text": "Approvato. Marco è owner del POC ArgoCD, deadline fine ottobre." }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Digital Twin",
+          "messages": [
+            {
+              "id": "eng-dt-1",
+              "from": "Davide Conti",
+              "date": "2026-09-10T11:00:00Z",
+              "text": "Aggiornamento AAS Studio: abbiamo completato l'editor per le Asset Administration Shell conformi allo standard IDTA. Il prossimo step è l'export AASX e l'integrazione con il server Eclipse BaSyx.",
+              "replies": [
+                { "from": "Elena Ricci", "date": "2026-09-10T11:25:00Z", "text": "Per Idrotec servono i submodel Nameplate e Technical Data entro novembre, è nel contratto." },
+                { "from": "Davide Conti", "date": "2026-09-10T11:40:00Z", "text": "Ok, li priorizziamo. Andrea mi dai una mano con la parte OPC UA per popolare i dati live?" },
+                { "from": "Andrea Galli", "date": "2026-09-10T12:00:00Z", "text": "Sì, riuso il connettore OPC UA di Atlas, così abbiamo un solo componente da mantenere." }
+              ]
+            },
+            {
+              "id": "eng-dt-2",
+              "from": "Andrea Galli",
+              "date": "2026-10-03T15:20:00Z",
+              "text": "Demo del Digital Twin fatta a Idrotec ieri. Hanno apprezzato la dashboard in tempo reale delle pompe. Richiesta nuova: vogliono predictive maintenance sulle pompe della linea 3 usando i dati di vibrazione.",
+              "replies": [
+                { "from": "Elena Ricci", "date": "2026-10-03T15:45:00Z", "text": "È fuori scope rispetto al contratto attuale. Preparo un'offerta separata, mi serve una stima da Francesca per la parte di machine learning." },
+                { "from": "Francesca Moretti", "date": "2026-10-03T16:10:00Z", "text": "Con i dati di vibrazione storici possiamo partire con un modello di anomaly detection in scikit-learn. Stima iniziale 6 settimane." }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "Progetti Clienti",
+      "channels": [
+        {
+          "name": "Idrotec",
+          "messages": [
+            {
+              "id": "pc-idro-1",
+              "from": "Elena Ricci",
+              "date": "2026-09-15T10:00:00Z",
+              "text": "Riepilogo SAL con Idrotec SpA: il referente lato cliente è Roberto Villa (responsabile manutenzione). Milestone 2 del progetto Digital Twin approvata. Fatturazione del 30% sbloccata.",
+              "replies": [
+                { "from": "Paolo Marino", "date": "2026-09-15T10:30:00Z", "text": "Ricevuto, emetto la fattura in settimana." }
+              ]
+            },
+            {
+              "id": "pc-idro-2",
+              "from": "Elena Ricci",
+              "date": "2026-10-08T09:00:00Z",
+              "text": "Roberto Villa ha confermato interesse per la predictive maintenance. Offerta inviata: 6 settimane, team Francesca Moretti + Andrea Galli. Attendiamo l'ok dal loro ufficio acquisti.",
+              "replies": []
+            }
+          ]
+        },
+        {
+          "name": "Lombardi Packaging",
+          "messages": [
+            {
+              "id": "pc-lomb-1",
+              "from": "Sara Esposito",
+              "date": "2026-09-05T13:00:00Z",
+              "text": "Progetto Atlas per Lombardi Packaging: integrazione tra il nostro MES e il loro SAP S/4HANA tramite SAP Integration Suite. Kickoff fatto, il loro IT manager è Chiara De Luca.",
+              "replies": [
+                { "from": "Andrea Galli", "date": "2026-09-05T13:30:00Z", "text": "Per la raccolta dati dalle linee usiamo OPC UA, le loro macchine Siemens lo supportano già." },
+                { "from": "Sara Esposito", "date": "2026-09-05T14:00:00Z", "text": "Ottimo. Io seguo la parte MES e le interfacce IDoc verso SAP." }
+              ]
+            },
+            {
+              "id": "pc-lomb-2",
+              "from": "Sara Esposito",
+              "date": "2026-10-01T11:00:00Z",
+              "text": "Rischio su Atlas: Chiara De Luca ci comunica che il go-live di SAP S/4HANA lato loro slitta a gennaio. Il nostro rilascio dell'integrazione slitta di conseguenza. Ho aggiornato il piano su Planner.",
+              "replies": [
+                { "from": "Giulia Rossi", "date": "2026-10-01T11:30:00Z", "text": "Ok. Usiamo il tempo per stabilizzare il connettore OPC UA dopo l'incidente di settembre." }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "IT & Dati",
+      "channels": [
+        {
+          "name": "Business Intelligence",
+          "messages": [
+            {
+              "id": "it-bi-1",
+              "from": "Francesca Moretti",
+              "date": "2026-09-12T10:00:00Z",
+              "text": "Nuovo report Power BI sull'efficienza OEE delle linee clienti, alimentato dal data warehouse su Azure Synapse. I dati arrivano dal MES ogni notte via Azure Data Factory.",
+              "replies": [
+                { "from": "Paolo Marino", "date": "2026-09-12T10:40:00Z", "text": "Si può aggiungere una vista con la marginalità per commessa? I dati sono nell'ERP Zucchetti." },
+                { "from": "Francesca Moretti", "date": "2026-09-12T11:00:00Z", "text": "Sì, serve un connettore verso Zucchetti. Lo mettiamo nel backlog del Q4." }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "Sicurezza",
+          "messages": [
+            {
+              "id": "it-sec-1",
+              "from": "Marco Bianchi",
+              "date": "2026-09-20T09:00:00Z",
+              "text": "Promemoria: entro fine ottobre tutti gli account devono avere MFA attiva su Microsoft Entra ID. Inoltre i segreti delle applicazioni vanno spostati su Azure Key Vault, niente più file .env nei repository.",
+              "replies": [
+                { "from": "Luca Ferri", "date": "2026-09-20T09:30:00Z", "text": "Aggiungo un controllo in GitLab CI con gitleaks per bloccare i segreti nei commit." }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

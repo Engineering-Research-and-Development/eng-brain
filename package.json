@@ -1,0 +1,32 @@
+{
+  "name": "engbrain",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Knowledge graph aziendale costruito dalle conversazioni Microsoft Teams, con LLM locale.",
+  "type": "module",
+  "scripts": {
+    "dev": "concurrently -n server,client -c blue,magenta \"node --watch server/index.js\" \"vite\"",
+    "build": "vite build",
+    "start": "node server/index.js",
+    "test": "node --test \"server/test/*.test.js\" \"client/src/**/*.test.js\""
+  },
+  "dependencies": {
+    "express": "^4.22.3"
+  },
+  "devDependencies": {
+    "@fontsource-variable/inter": "^5.3.0",
+    "@vitejs/plugin-react": "^6.1.2",
+    "concurrently": "^10.0.6",
+    "i18next": "^26.5.4",
+    "i18next-browser-languagedetector": "^8.2.1",
+    "lucide-react": "^1.61.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-force-graph-2d": "^1.29.2",
+    "react-force-graph-3d": "^1.29.2",
+    "react-i18next": "^17.1.0",
+    "three": "^0.186.1",
+    "three-spritetext": "^1.10.0",
+    "vite": "^8.3.5"
+  }
+}
