@@ -162,13 +162,17 @@ export default function App() {
   const focus = useCallback((id) => requestAnimationFrame(() => graphRef.current?.focus(id)), []);
   const fitSoon = () => setTimeout(() => graphRef.current?.fit(), 450);
 
+  // Vince sempre l'ultima selezione, anche se un caricamento precedente finisce dopo.
+  const selectSeq = useRef(0);
   const select = useCallback((id, { fly = true } = {}) => {
+    const seq = ++selectSeq.current;
     if (!id) {
       setSelectedId(null);
       return;
     }
     // Con il grafo parziale, carica l'entità e i suoi vicini prima di mostrarla.
     ensureLoaded([id], 1).catch((e) => setError(e.message)).finally(() => {
+      if (seq !== selectSeq.current) return;
       setSelectedId(id);
       setRightOpen(true);
       setRightTab('details');

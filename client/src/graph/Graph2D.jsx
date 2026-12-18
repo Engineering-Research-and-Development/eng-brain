@@ -2,10 +2,13 @@ import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 're
 import ForceGraph2D from 'react-force-graph-2d';
 import { useTranslation } from 'react-i18next';
 import { colorOf, GRAPH_THEME, hexToRgba } from '../colors.js';
-import { idOf, tooltipHtml, useActiveSet, useElementSize, useGraphData } from './useGraphData.js';
+import { idOf, tooltipHtml, useActiveSet, useElementSize, useGraphClick, useGraphData } from './useGraphData.js';
 
 const radius = (n) => 3.5 + Math.sqrt(n.degree || 0) * 1.9;
 const NO_INSETS = { left: 0, right: 0, top: 0, bottom: 0 };
+const NOOP = () => {};
+// Margine (in unità del grafo) attorno al nodo che conta ancora come click sul nodo.
+const HIT_MARGIN = 3;
 
 const Graph2D = forwardRef(function Graph2D(
   { graph, hiddenTypes, visibleIds, selectedId, highlightIds, showLabels, theme, insets = NO_INSETS, onSelect }, ref,
@@ -79,6 +82,26 @@ const Graph2D = forwardRef(function Graph2D(
     fgRef.current?.d3Force('link')?.distance(55);
   }, []);
 
+  // Nodo sotto il puntatore, calcolato sulle posizioni correnti (non sulla mappa ritardata della libreria).
+  useGraphClick(wrapRef, (x, y) => {
+    const fg = fgRef.current;
+    if (!fg) return null;
+    const p = fg.screen2GraphCoords(x, y);
+    // Tolleranza minima di qualche pixel anche a zoom molto basso, dove i nodi sono minuscoli.
+    const minReach = 6 / fg.zoom();
+    let best = null;
+    let bestGap = Infinity;
+    for (const n of live.current.data.nodes) {
+      if (!Number.isFinite(n.x)) continue;
+      const gap = Math.hypot(n.x - p.x, n.y - p.y) - Math.max(radius(n) + HIT_MARGIN, minReach);
+      if (gap <= 0 && gap < bestGap) {
+        best = n;
+        bestGap = gap;
+      }
+    }
+    return best?.id ?? null;
+  }, onSelect);
+
   const isActiveLink = (l) => active && active.has(idOf(l.source)) && active.has(idOf(l.target));
 
   return (
@@ -96,8 +119,8 @@ const Graph2D = forwardRef(function Graph2D(
           fitted.current = true;
         }}
         nodeLabel={(n) => tooltipHtml(n, t(`types.${n.type}`, n.type))}
-        onNodeClick={(n) => onSelect(n.id)}
-        onBackgroundClick={() => onSelect(null)}
+        // I click li gestisce useGraphClick; il callback vuoto serve solo al cursore a manina.
+        onNodeClick={NOOP}
         onNodeHover={(n) => setHoverId(n?.id || null)}
         linkCurvature={0.14}
         linkColor={(l) => (isActiveLink(l) ? colors.linkActive : active ? colors.linkDim : colors.link)}
@@ -173,7 +196,7 @@ const Graph2D = forwardRef(function Graph2D(
         nodePointerAreaPaint={(node, color, ctx) => {
           ctx.fillStyle = color;
           ctx.beginPath();
-          ctx.arc(node.x, node.y, radius(node) + 3, 0, 2 * Math.PI);
+          ctx.arc(node.x, node.y, radius(node) + HIT_MARGIN, 0, 2 * Math.PI);
           ctx.fill();
         }}
       />

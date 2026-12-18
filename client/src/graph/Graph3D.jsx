@@ -5,10 +5,12 @@ import SpriteText from 'three-spritetext';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import { useTranslation } from 'react-i18next';
 import { colorOf, GRAPH_THEME } from '../colors.js';
-import { idOf, tooltipHtml, useActiveSet, useElementSize, useGraphData } from './useGraphData.js';
+import { idOf, tooltipHtml, useActiveSet, useElementSize, useGraphClick, useGraphData } from './useGraphData.js';
 
 const radius = (n) => 3.4 + Math.sqrt(n.degree || 0) * 2.1;
 const NO_INSETS = { left: 0, right: 0, top: 0, bottom: 0 };
+const NOOP = () => {};
+const raycaster = new THREE.Raycaster();
 const SPHERE = new THREE.SphereGeometry(1, 32, 24);
 const LINK_3D = {
   dark: { link: '#3b4266', active: '#c4b5fd', dim: '#161a2e' },
@@ -84,9 +86,12 @@ const Graph3D = forwardRef(function Graph3D(
     label.borderRadius = 3.5;
     label.position.y = -(radius(node) + 6.5);
     label.material.depthWrite = false;
+    // three.js colpisce anche gli oggetti invisibili: un'etichetta nascosta coprirebbe i nodi dietro.
+    const labelRaycast = label.raycast.bind(label);
+    label.raycast = (rc, hits) => { if (label.visible) labelRaycast(rc, hits); };
     const group = new THREE.Group();
     group.add(mesh, label);
-    group.userData = { mesh, label, baseEmissive };
+    group.userData = { mesh, label, baseEmissive, nodeId: node.id };
     node.__threeObj = group;
     applyVisual(node);
     return group;
@@ -121,6 +126,19 @@ const Graph3D = forwardRef(function Graph3D(
     else cam.clearViewOffset();
     cam.updateProjectionMatrix();
   }, [offsetX, size.width, size.height]);
+
+  // Alla fine del trascinamento di un nodo (che scatta anche con un semplice click) la libreria
+  // invia al documento un finto pointerup "touch". OrbitControls, che sta ancora gestendo il vero
+  // click, va in errore e l'eccezione interrompe la pulizia di DragControls: il nodo resta
+  // "agganciato" e segue il mouse, e i click successivi si comportano male. Il finto evento
+  // non serve (il vero pointerup arriva subito dopo): lo fermiamo prima che arrivi ai controlli.
+  useEffect(() => {
+    const swallow = (ev) => {
+      if (!ev.isTrusted && ev.pointerType === 'touch' && ev.target === document) ev.stopImmediatePropagation();
+    };
+    window.addEventListener('pointerup', swallow, true);
+    return () => window.removeEventListener('pointerup', swallow, true);
+  }, []);
 
   useEffect(() => {
     const controls = fgRef.current?.controls();
@@ -189,6 +207,22 @@ const Graph3D = forwardRef(function Graph3D(
     },
   }), [cache]);
 
+  // Nodo sotto il puntatore al momento del click: raycast solo sui nodi (non su archi e particelle).
+  const liveData = useRef(data);
+  liveData.current = data;
+  useGraphClick(wrapRef, (x, y) => {
+    const fg = fgRef.current;
+    if (!fg || !size.width || !size.height) return null;
+    const objects = liveData.current.nodes.map((n) => n.__threeObj).filter(Boolean);
+    raycaster.setFromCamera(new THREE.Vector2((x / size.width) * 2 - 1, -(y / size.height) * 2 + 1), fg.camera());
+    for (const hit of raycaster.intersectObjects(objects, true)) {
+      for (let o = hit.object; o; o = o.parent) {
+        if (o.userData?.nodeId !== undefined) return o.userData.nodeId;
+      }
+    }
+    return null;
+  }, onSelect);
+
   const isActiveLink = (l) => active && active.has(idOf(l.source)) && active.has(idOf(l.target));
 
   return (
@@ -208,8 +242,8 @@ const Graph3D = forwardRef(function Graph3D(
         }}
         nodeThreeObject={nodeThreeObject}
         nodeLabel={(n) => tooltipHtml(n, t(`types.${n.type}`, n.type))}
-        onNodeClick={(n) => onSelect(n.id)}
-        onBackgroundClick={() => onSelect(null)}
+        // I click li gestisce useGraphClick; il callback vuoto serve solo al cursore a manina.
+        onNodeClick={NOOP}
         onNodeHover={(n) => setHoverId(n?.id || null)}
         linkColor={(l) => (isActiveLink(l) ? linkColors.active : active ? linkColors.dim : linkColors.link)}
         linkOpacity={dark ? 0.55 : 0.7}
