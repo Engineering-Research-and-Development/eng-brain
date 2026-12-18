@@ -30,7 +30,8 @@
     "zoomOut": "Alejar",
     "fit": "Ajustar a la vista",
     "labels": "Etiquetas",
-    "clearHighlight": "Quitar resaltado ({{count}})"
+    "clearHighlight": "Quitar resaltado ({{count}})",
+    "partial": "Mostrando {{shown}} de {{total}} entidades · busca o usa Enfoque para ver el resto"
   },
   "filters": {
     "title": "Tipos de entidad",
@@ -187,7 +188,8 @@
     "hideLog": "Ocultar registro",
     "cancel": "Cancelar",
     "indexing": "Indexación semántica…",
-    "updated": "{{count}} actualizados"
+    "updated": "{{count}} actualizados",
+    "interrupted": "Interrumpida"
   },
   "common": {
     "close": "Cerrar",
@@ -232,5 +234,16 @@
   "source": {
     "remove": "Quitar fuente",
     "removeConfirm": "¿Quitar «{{title}}» y todo lo extraído de ella?"
+  },
+  "auth": {
+    "error": "No se puede iniciar EngBrain: {{message}}",
+    "retry": "Reintentar",
+    "signOut": "Cerrar sesión",
+    "adminOnly": "Solo para administradores",
+    "role": {
+      "viewer": "Lector",
+      "operator": "Operador",
+      "admin": "Administrador"
+    }
   }
 }

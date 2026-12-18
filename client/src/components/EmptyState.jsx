@@ -1,7 +1,7 @@
 import { useTranslation } from 'react-i18next';
 import { Plug, Upload, Sparkles, ArrowRight } from 'lucide-react';
 
-export default function EmptyState({ onConfigure, onImport, llmReady }) {
+export default function EmptyState({ onConfigure, onImport, llmReady, canEdit = true }) {
   const { t } = useTranslation();
   const steps = [
     { icon: Plug, title: t('empty.step1'), text: t('empty.step1Text'), done: llmReady },
@@ -28,10 +28,12 @@ export default function EmptyState({ onConfigure, onImport, llmReady }) {
           </div>
         ))}
       </div>
-      <div className="hero-actions">
-        <button className="btn ghost lg" onClick={onConfigure}><Plug size={17} /> {t('empty.configure')}</button>
-        <button className="btn primary lg" onClick={onImport}>{t('empty.import')} <ArrowRight size={17} /></button>
-      </div>
+      {canEdit && (
+        <div className="hero-actions">
+          {onConfigure && <button className="btn ghost lg" onClick={onConfigure}><Plug size={17} /> {t('empty.configure')}</button>}
+          <button className="btn primary lg" onClick={onImport}>{t('empty.import')} <ArrowRight size={17} /></button>
+        </div>
+      )}
     </div>
   );
 }

@@ -808,3 +808,12 @@ input[type='range'] { padding: 0; border: 0; background: transparent; accent-col
   .app.right-open .left-panel { display: none; }
   .left-panel, .right-panel { left: 10px; right: 10px; width: auto; }
 }
+
+/* Errore all'avvio (login o server non raggiungibile) */
+.boot-error {
+  min-height: 100vh; display: grid; place-content: center; gap: 14px; padding: 24px;
+  text-align: center; color: var(--text);
+}
+.boot-error h1 { margin: 0; font-size: 28px; }
+.boot-error p { margin: 0; max-width: 520px; color: var(--text-2, inherit); }
+.boot-error .btn { justify-self: center; }

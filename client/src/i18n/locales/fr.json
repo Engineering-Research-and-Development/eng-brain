@@ -30,7 +30,8 @@
     "zoomOut": "Zoom arrière",
     "fit": "Ajuster à la vue",
     "labels": "Étiquettes",
-    "clearHighlight": "Effacer la surbrillance ({{count}})"
+    "clearHighlight": "Effacer la surbrillance ({{count}})",
+    "partial": "{{shown}} entités affichées sur {{total}} · recherchez ou utilisez Focus pour voir les autres"
   },
   "filters": {
     "title": "Types d'entités",
@@ -187,7 +188,8 @@
     "hideLog": "Masquer le journal",
     "cancel": "Annuler",
     "indexing": "Indexation sémantique…",
-    "updated": "{{count}} mis à jour"
+    "updated": "{{count}} mis à jour",
+    "interrupted": "Interrompue"
   },
   "common": {
     "close": "Fermer",
@@ -232,5 +234,16 @@
   "source": {
     "remove": "Retirer la source",
     "removeConfirm": "Retirer « {{title}} » et tout ce qui en a été extrait ?"
+  },
+  "auth": {
+    "error": "Impossible de démarrer EngBrain : {{message}}",
+    "retry": "Réessayer",
+    "signOut": "Se déconnecter",
+    "adminOnly": "Réservé aux administrateurs",
+    "role": {
+      "viewer": "Lecteur",
+      "operator": "Opérateur",
+      "admin": "Administrateur"
+    }
   }
 }

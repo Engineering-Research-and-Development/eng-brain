@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { keywordSearch, tokens } from '../ask.js';
+import { keywordSearch, tokens } from '../services/ask.js';
 
 test('tokens rimuove stopword e parole corte', () => {
   assert.deepEqual(tokens('Chi lavora sul progetto Atlas?'), ['lavora', 'progetto', 'atlas']);

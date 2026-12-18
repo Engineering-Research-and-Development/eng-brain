@@ -5,7 +5,7 @@ import AskPanel from './AskPanel.jsx';
 import PathCard from './PathCard.jsx';
 
 export default function Inspector({
-  tab, setTab, onClose, node, graph, nodesById, onSelect, onFocus, onHighlight, onAction, onRemoveSource, path, onClosePath,
+  tab, setTab, onClose, node, graph, nodesById, onSelect, onFocus, onHighlight, onAction, onRemoveSource, path, onClosePath, canEdit,
 }) {
   const { t } = useTranslation();
   return (
@@ -23,7 +23,7 @@ export default function Inspector({
       </div>
       <div className="panel-body" hidden={tab !== 'details'}>
         {path && <PathCard path={path} nodesById={nodesById} onSelect={onSelect} onClose={onClosePath} />}
-        <NodeDetails node={node} graph={graph} nodesById={nodesById} onSelect={onSelect} onFocus={onFocus} onAction={onAction} onRemoveSource={onRemoveSource} />
+        <NodeDetails node={node} graph={graph} nodesById={nodesById} onSelect={onSelect} onFocus={onFocus} onAction={onAction} onRemoveSource={onRemoveSource} canEdit={canEdit} />
       </div>
       <div className="panel-body ask-body" hidden={tab !== 'ask'}>
         <AskPanel nodesById={nodesById} onHighlight={onHighlight} onSelect={onSelect} />

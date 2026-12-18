@@ -1,15 +1,11 @@
-// Configurazione dell'applicazione.
+// Impostazioni dell'applicazione modificabili dall'interfaccia (LLM, estrazione, embedding, Teams).
 //
-// Le impostazioni modificabili dall'interfaccia sono salvate in Neo4j (nodo :Meta), così più
-// istanze del server condividono la stessa configurazione e il server non ha stato su disco.
-// I segreti NON vengono mai salvati: si leggono solo dalle variabili d'ambiente
-// (LLM_API_KEY, TEAMS_CLIENT_SECRET), tipicamente da .env o da un secret manager.
+// Sono salvate in Neo4j (nodo :Meta), così più istanze del server condividono la stessa
+// configurazione e il server non ha stato su disco. I segreti NON vengono mai salvati:
+// arrivano solo dall'ambiente (config.secrets: LLM_API_KEY, TEAMS_CLIENT_SECRET).
 
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { META_ID, read, write } from './db.js';
-
-export const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+import config from '../config/index.js';
+import { META_ID, read, write } from '../db/index.js';
 
 const DEFAULTS = {
   llm: {
@@ -64,8 +60,8 @@ export function stripSecrets(cfg) {
 }
 
 function withEnvSecrets(cfg) {
-  cfg.llm.apiKey = process.env.LLM_API_KEY || '';
-  cfg.teams.clientSecret = process.env.TEAMS_CLIENT_SECRET || '';
+  cfg.llm.apiKey = config.secrets.llmApiKey;
+  cfg.teams.clientSecret = config.secrets.teamsClientSecret;
   return cfg;
 }
 

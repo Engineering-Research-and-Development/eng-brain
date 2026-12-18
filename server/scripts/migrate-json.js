@@ -10,9 +10,10 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { SERVER_DIR, saveConfig } from '../config.js';
-import { closeDb, connect, initSchema } from '../db.js';
-import { importStore, stats } from '../graphStore.js';
+import { SERVER_DIR } from '../config/index.js';
+import { saveConfig } from '../models/Settings.js';
+import { closeDb, connect, migrate } from '../db/index.js';
+import { importStore, stats } from '../models/Graph.js';
 
 const args = process.argv.slice(2);
 const force = args.includes('--force');
@@ -25,7 +26,7 @@ const readJson = (file) => {
 
 try {
   await connect();
-  await initSchema();
+  await migrate();
 
   const graph = readJson('graph.json');
   const config = readJson('config.json');

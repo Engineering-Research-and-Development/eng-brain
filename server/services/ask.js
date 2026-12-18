@@ -1,8 +1,8 @@
 // "Chiedi al grafo": retrieval sul grafo (parole chiave + embeddings se attivi) e risposta dell'LLM.
 
 import { chat } from './llm.js';
-import { getDerived, normKey } from './graphStore.js';
-import { semanticSearch } from './embeddings.js';
+import { getDerived, getDocumentsWithText, normKey } from '../models/Graph.js';
+import { semanticSearch } from '../models/Embedding.js';
 
 const STOPWORDS = new Set(('il lo la i gli le un uno una di a da in con su per tra fra e o che chi cosa come ' +
   'quale quali quando dove perche del della dei delle dello degli al alla ai alle nel nella nei nelle sul sulla ' +
@@ -32,7 +32,7 @@ export function keywordSearch(nodes, question) {
 }
 
 export async function askGraph(question, config) {
-  const { nodes, nodesById, links, documents } = await getDerived();
+  const { nodes, nodesById, links } = await getDerived();
   if (!nodes.length) throw new Error('Il grafo è vuoto: importa prima qualche dato.');
 
   const keyword = keywordSearch(nodes, question).slice(0, 8).map((x) => x.id);
@@ -65,8 +65,9 @@ export async function askGraph(question, config) {
   seeds.forEach((id, rank) => {
     for (const d of nodesById.get(id)?.sources || []) docScore[d] = (docScore[d] || 0) + 1 / (1 + rank * 0.2);
   });
-  const docs = Object.entries(docScore).sort((a, b) => b[1] - a[1]).slice(0, 6)
-    .map(([id]) => documents[id]).filter(Boolean);
+  const docs = await getDocumentsWithText(
+    Object.entries(docScore).sort((a, b) => b[1] - a[1]).slice(0, 6).map(([id]) => id),
+  );
 
   const name = (id) => nodesById.get(id)?.name || id;
   const context = [

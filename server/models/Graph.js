@@ -15,7 +15,9 @@
 // rielaborare un thread sostituisce solo la sua proiezione, nella stessa transazione.
 
 import crypto from 'node:crypto';
-import { autoCommit, BUMP_REV, int, META_ID, read, writeTx } from './db.js';
+import { autoCommit, BUMP_REV, int, META_ID, read, writeTx } from '../db/index.js';
+import config from '../config/index.js';
+import { httpError } from '../services/errors.js';
 
 const STORE_VERSION = 2;
 const MAX_STORED_TEXT = 4000;
@@ -65,7 +67,6 @@ export const hashText = (s) => crypto.createHash('sha1').update(String(s)).diges
 
 const relKey = (type) => String(type || 'collegato_a').toLowerCase().trim().replace(/\s+/g, '_').slice(0, 40) || 'collegato_a';
 const topVoted = (votes) => Object.entries(votes).sort((a, b) => b[1] - a[1])[0]?.[0];
-const httpError = (message, httpStatus) => Object.assign(new Error(message), { httpStatus });
 
 // ---------------------------------------------------------------------------
 // Proiezione di un documento (funzioni pure, senza database)
@@ -285,9 +286,10 @@ async function loadDerived(rev) {
   const linkRows = await read(`
     MATCH (s:Entity)-[r:RELATES]->(t:Entity)
     RETURN s.key AS source, t.key AS target, r.type AS type, sum(r.count) AS weight, collect(DISTINCT r.doc) AS sources`);
+  // Solo i metadati: il testo dei thread si legge da Neo4j quando serve (getDocument).
   const docRows = await read(`
     MATCH (d:Document)
-    RETURN d {.id, .title, .team, .channel, .authors, .date, .url, .text} AS doc`);
+    RETURN d {.id, .title, .team, .channel, .authors, .date, .url} AS doc`);
 
   const nodes = nodeRows.map((row) => {
     const names = {};
@@ -351,14 +353,103 @@ export async function getDerived() {
   return pending.promise;
 }
 
-export async function getGraph() {
+/** Default per GET /api/graph: oltre qualche migliaio di nodi la vista 3D non è più leggibile. */
+const defaultLimit = () => config.graph.maxNodes;
+
+const linksAmong = (links, ids) => links.filter((l) => ids.has(l.source) && ids.has(l.target));
+
+/**
+ * Grafo per la visualizzazione: le `limit` entità più collegate e le relazioni fra di esse.
+ * `meta` riporta i totali, così il client sa se sta vedendo solo una parte del grafo.
+ */
+export async function getGraph({ limit = defaultLimit() } = {}) {
   const { nodes, links, documents } = await getDerived();
-  return { nodes, links, documents };
+  const max = Math.max(1, Math.trunc(limit) || defaultLimit());
+  const meta = {
+    totalNodes: nodes.length,
+    totalLinks: links.length,
+    totalDocuments: Object.keys(documents).length,
+    truncated: nodes.length > max,
+  };
+  if (!meta.truncated) return { nodes, links, meta };
+  const top = [...nodes].sort((a, b) => b.degree - a.degree || a.id.localeCompare(b.id)).slice(0, max);
+  const ids = new Set(top.map((n) => n.id));
+  return { nodes: top, links: linksAmong(links, ids), meta };
+}
+
+/** Grafo completo (export GraphML). */
+export async function getFullGraph() {
+  const { nodes, links } = await getDerived();
+  return { nodes, links };
+}
+
+/**
+ * Entità richieste (più i loro vicini se `hops` = 1) con tutte le relazioni incidenti.
+ * Serve al client per caricare su richiesta le parti del grafo non ancora visualizzate.
+ */
+export async function getSubgraph(ids, { hops = 0 } = {}) {
+  const { nodesById, links } = await getDerived();
+  const wanted = new Set(ids.filter((id) => nodesById.has(id)));
+  const incident = links.filter((l) => wanted.has(l.source) || wanted.has(l.target));
+  const nodeIds = new Set(wanted);
+  if (hops >= 1) for (const l of incident) { nodeIds.add(l.source); nodeIds.add(l.target); }
+  return {
+    nodes: [...nodeIds].map((id) => nodesById.get(id)),
+    links: incident.filter((l) => nodeIds.has(l.source) && nodeIds.has(l.target)),
+  };
+}
+
+const fold = (s) => String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+
+/** Ricerca per nome, alias e descrizione su tutto il grafo (anche la parte non visualizzata). */
+export async function searchEntities(query, { limit = 50, exclude } = {}) {
+  const q = fold(query.trim());
+  if (!q) return [];
+  const { nodes } = await getDerived();
+  const scored = [];
+  for (const n of nodes) {
+    if (n.id === exclude) continue;
+    const name = fold(n.name);
+    const names = fold([n.name, ...n.aliases].join(' '));
+    let score = 0;
+    if (name === q) score = 4;
+    else if (name.startsWith(q)) score = 3;
+    else if (names.includes(q)) score = 2;
+    else if (fold(n.descriptions.join(' ')).includes(q)) score = 1;
+    if (score) scored.push({ n, score });
+  }
+  return scored
+    .sort((a, b) => b.score - a.score || b.n.degree - a.n.degree)
+    .slice(0, Math.min(200, Math.max(1, limit)))
+    .map((x) => x.n);
+}
+
+/** Metadati dei documenti richiesti (senza testo), nell'ordine dato. */
+export async function getDocuments(ids) {
+  const { documents } = await getDerived();
+  return ids.map((id) => documents[id]).filter(Boolean);
+}
+
+/** Documenti completi di testo, letti da Neo4j. */
+export async function getDocumentsWithText(ids) {
+  if (!ids.length) return [];
+  const rows = await read(`
+    UNWIND range(0, size($ids) - 1) AS i
+    MATCH (d:Document {id: $ids[i]})
+    RETURN d {.id, .title, .team, .channel, .authors, .date, .url, .text} AS doc
+    ORDER BY i`, { ids });
+  return rows.map((r) => r.doc);
+}
+
+export async function getDocument(id) {
+  const [doc] = await getDocumentsWithText([id]);
+  if (!doc) throw httpError(404, 'Documento non trovato');
+  return doc;
 }
 
 async function requireNode(id) {
   const node = (await getDerived()).nodesById.get(id);
-  if (!node) throw httpError('Entità non trovata', 404);
+  if (!node) throw httpError(404, 'Entità non trovata');
   return node;
 }
 
@@ -406,11 +497,11 @@ export async function editNode(id, { name, type }) {
   const set = {};
   if (name !== undefined) {
     const clean = String(name).trim();
-    if (!clean) throw httpError('Il nome non può essere vuoto', 400);
+    if (!clean) throw httpError(400, 'Il nome non può essere vuoto');
     set.editName = clean;
   }
   if (type !== undefined) {
-    if (!ENTITY_TYPES.includes(type)) throw httpError('Tipo non valido', 400);
+    if (!ENTITY_TYPES.includes(type)) throw httpError(400, 'Tipo non valido');
     set.editType = type;
   }
   await writeTx(async (tx) => {
@@ -424,7 +515,7 @@ export async function editNode(id, { name, type }) {
 export async function mergeNodes(fromId, intoId) {
   await requireNode(fromId);
   const into = await requireNode(intoId);
-  if (fromId === intoId) throw httpError('Non puoi unire un\'entità con sé stessa', 400);
+  if (fromId === intoId) throw httpError(400, 'Non puoi unire un\'entità con sé stessa');
   await writeTx(async (tx) => {
     await tx.run(`
       MATCH (f:Entity {key: $from}), (i:Entity {key: $into})

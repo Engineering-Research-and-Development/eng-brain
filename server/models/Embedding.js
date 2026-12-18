@@ -2,9 +2,9 @@
 // salvato su Neo4j (proprietà `embedding` di :Entity) con un indice vettoriale nativo.
 // Viene aggiornato in modo incrementale (solo i nodi il cui testo è cambiato).
 
-import { autoCommit, int, META_ID, read, write } from './db.js';
-import { embed } from './llm.js';
-import { getDerived, hashText } from './graphStore.js';
+import { autoCommit, int, META_ID, read, write } from '../db/index.js';
+import { embed } from '../services/llm.js';
+import { getDerived, hashText } from './Graph.js';
 
 const INDEX = 'entity_embedding';
 const BATCH = 32;

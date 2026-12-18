@@ -1,17 +1,48 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  ArrowLeft, ArrowRight, ChevronDown, Crosshair, Ellipsis, ExternalLink, Focus, Merge, MousePointerClick,
+  ArrowLeft, ArrowRight, ChevronDown, Crosshair, Ellipsis, ExternalLink, Focus, LoaderCircle, Merge, MousePointerClick,
   Pencil, Route, Shapes, Trash2,
 } from 'lucide-react';
+import { api } from '../api.js';
 import { colorOf, iconOf } from '../colors.js';
 import { idOf } from '../graph/useGraphData.js';
 import Popover from './ui/Popover.jsx';
 
-export default function NodeDetails({ node, graph, nodesById, onSelect, onFocus, onAction, onRemoveSource }) {
+const MAX_SOURCES = 500;
+
+export default function NodeDetails({ node, graph, nodesById, onSelect, onFocus, onAction, onRemoveSource, canEdit = true }) {
   const { t, i18n } = useTranslation();
   const [openDoc, setOpenDoc] = useState(null);
+  const [docs, setDocs] = useState([]);
+  const [texts, setTexts] = useState({}); // id → testo del thread, caricato all'apertura
   const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+
+  // Le fonti (solo metadati) arrivano dal server quando si apre un'entità.
+  const sourcesKey = node ? node.sources.join('\u0000') : '';
+  useEffect(() => {
+    setDocs([]);
+    setOpenDoc(null);
+    if (!node?.sources.length) return undefined;
+    let cancelled = false;
+    api.lookupDocuments(node.sources.slice(0, MAX_SOURCES))
+      .then(({ documents }) => !cancelled && setDocs(
+        [...documents].sort((a, b) => (b.date || '').localeCompare(a.date || '')),
+      ))
+      .catch(() => {});
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [node?.id, sourcesKey]);
+
+  const toggleDoc = (id) => {
+    const next = openDoc === id ? null : id;
+    setOpenDoc(next);
+    if (next && texts[next] === undefined) {
+      api.getDocument(next)
+        .then((d) => setTexts((m) => ({ ...m, [next]: d.text || '' })))
+        .catch((err) => setTexts((m) => ({ ...m, [next]: `⚠ ${err.message}` })));
+    }
+  };
 
   const relations = useMemo(() => {
     if (!node) return [];
@@ -37,8 +68,6 @@ export default function NodeDetails({ node, graph, nodesById, onSelect, onFocus,
 
   const Icon = iconOf(node.type);
   const color = colorOf(node.type);
-  const docs = node.sources.map((id) => graph.documents[id]).filter(Boolean)
-    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
   const fmtDate = (d) => (d ? new Date(d).toLocaleDateString(i18n.resolvedLanguage, { day: 'numeric', month: 'short', year: 'numeric' }) : '');
 
   return (
@@ -63,13 +92,15 @@ export default function NodeDetails({ node, graph, nodesById, onSelect, onFocus,
         <button className="action-btn" onClick={() => onAction('path', node)} title={t('entity.pathHint')}>
           <Route size={15} /> <span>{t('entity.path')}</span>
         </button>
-        <Popover label={t('entity.actions')} trigger={<Ellipsis size={17} />}>
-          <button className="menu-item" onClick={() => onAction('rename', node)}><Pencil size={15} /> <span className="grow">{t('entity.rename')}</span></button>
-          <button className="menu-item" onClick={() => onAction('type', node)}><Shapes size={15} /> <span className="grow">{t('entity.changeType')}</span></button>
-          <button className="menu-item" onClick={() => onAction('merge', node)}><Merge size={15} /> <span className="grow">{t('entity.merge')}</span></button>
-          <div className="menu-sep" />
-          <button className="menu-item danger" onClick={() => onAction('delete', node)}><Trash2 size={15} /> <span className="grow">{t('entity.delete')}</span></button>
-        </Popover>
+        {canEdit && (
+          <Popover label={t('entity.actions')} trigger={<Ellipsis size={17} />}>
+            <button className="menu-item" onClick={() => onAction('rename', node)}><Pencil size={15} /> <span className="grow">{t('entity.rename')}</span></button>
+            <button className="menu-item" onClick={() => onAction('type', node)}><Shapes size={15} /> <span className="grow">{t('entity.changeType')}</span></button>
+            <button className="menu-item" onClick={() => onAction('merge', node)}><Merge size={15} /> <span className="grow">{t('entity.merge')}</span></button>
+            <div className="menu-sep" />
+            <button className="menu-item danger" onClick={() => onAction('delete', node)}><Trash2 size={15} /> <span className="grow">{t('entity.delete')}</span></button>
+          </Popover>
+        )}
       </div>
 
       {node.aliases.length > 0 && (
@@ -110,11 +141,11 @@ export default function NodeDetails({ node, graph, nodesById, onSelect, onFocus,
       </section>
 
       <section>
-        <h4 className="section-label">{t('details.sources')} <span>{docs.length}</span></h4>
+        <h4 className="section-label">{t('details.sources')} <span>{node.sources.length}</span></h4>
         <ul className="source-list">
           {docs.map((d) => (
             <li key={d.id} className={openDoc === d.id ? 'open' : ''}>
-              <button className="source-head" onClick={() => setOpenDoc(openDoc === d.id ? null : d.id)}>
+              <button className="source-head" onClick={() => toggleDoc(d.id)}>
                 <div className="grow">
                   <div className="source-title">{d.title}</div>
                   <div className="source-meta">
@@ -125,10 +156,10 @@ export default function NodeDetails({ node, graph, nodesById, onSelect, onFocus,
               </button>
               {openDoc === d.id && (
                 <div className="source-body">
-                  <pre>{d.text}</pre>
+                  {texts[d.id] === undefined ? <LoaderCircle size={16} className="spin" /> : <pre>{texts[d.id]}</pre>}
                   <div className="source-actions">
                     {d.url && <a href={d.url} target="_blank" rel="noreferrer">{t('details.openInTeams')} <ExternalLink size={12} /></a>}
-                    <button className="text-btn danger" onClick={() => onRemoveSource(d)}><Trash2 size={12} /> {t('source.remove')}</button>
+                    {canEdit && <button className="text-btn danger" onClick={() => onRemoveSource(d)}><Trash2 size={12} /> {t('source.remove')}</button>}
                   </div>
                 </div>
               )}

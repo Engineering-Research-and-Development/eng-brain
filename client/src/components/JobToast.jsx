@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Ban, CircleCheck, CircleX, LoaderCircle, X } from 'lucide-react';
+import { Ban, CircleAlert, CircleCheck, CircleX, LoaderCircle, X } from 'lucide-react';
 import { api } from '../api.js';
 
-const ICONS = { running: LoaderCircle, completed: CircleCheck, cancelled: Ban, error: CircleX };
+const ICONS = { running: LoaderCircle, completed: CircleCheck, cancelled: Ban, error: CircleX, interrupted: CircleAlert };
 
-export default function JobToast({ job, onUpdate, onProgress, onClose }) {
+export default function JobToast({ job, onUpdate, onProgress, onClose, canCancel = true }) {
   const { t } = useTranslation();
   const [showLog, setShowLog] = useState(false);
   const lastDone = useRef(job.done);
@@ -47,7 +47,7 @@ export default function JobToast({ job, onUpdate, onProgress, onClose }) {
           <div className="muted small">{phase}</div>
         </div>
         {job.status === 'running'
-          ? <button className="text-btn" onClick={() => api.cancelJob(job.id)}>{t('job.cancel')}</button>
+          ? canCancel && <button className="text-btn" onClick={() => api.cancelJob(job.id).catch(() => {})}>{t('job.cancel')}</button>
           : <button className="icon-btn sm" onClick={onClose} aria-label={t('common.close')}><X size={15} /></button>}
       </div>
       <div className={`progress ${job.status === 'running' ? 'live' : ''}`}><div style={{ width: `${job.status === 'completed' || job.stage === 'indexing' ? 100 : pct}%` }} /></div>

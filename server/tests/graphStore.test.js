@@ -1,7 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { closeDb, needsDb } from './helpers.js';
-import * as g from '../graphStore.js';
+import * as g from '../models/Graph.js';
 
 after(closeDb);
 
@@ -59,7 +59,8 @@ test('costruisce nodi strutturali ed estratti, con voto sul tipo', needsDb, asyn
     entities: [{ name: 'Atlas', type: 'Project', description: 'Integrazione SAP' }, { name: 'SAP', type: 'Tecnologia' }],
     relations: [{ source: 'Atlas', target: 'SAP', type: 'integra' }, { source: 'Atlas', target: 'Anna Neri', type: 'gestito da' }],
   });
-  const { nodes, links, documents } = await g.getGraph();
+  const { nodes, links } = await g.getGraph();
+  const [d1] = await g.getDocumentsWithText(['d1']);
   assert.equal((await node('Atlas')).type, 'Progetto');
   assert.deepEqual((await node('Atlas')).descriptions, ['Integrazione SAP']);
   assert.equal((await node('Eng')).type, 'Team');
@@ -68,8 +69,8 @@ test('costruisce nodi strutturali ed estratti, con voto sul tipo', needsDb, asyn
   assert.equal((await node('Anna Neri')).type, 'Persona');
   assert.ok(links.some((l) => l.type === 'gestito_da' && l.sources.includes('d1')));
   assert.ok(nodes.every((n) => typeof n.degree === 'number'));
-  assert.equal(documents.d1.text, 'a');
-  assert.equal(documents.d1.extraction, undefined, 'l\'estrazione grezza non va al browser');
+  assert.equal(d1.text, 'a');
+  assert.equal(d1.extraction, undefined, 'l\'estrazione grezza non va al browser');
 });
 
 test('documentStatus rileva documenti nuovi, invariati e modificati', needsDb, async () => {
@@ -187,6 +188,44 @@ test('neighborhood rispetta il numero di salti, ignorando la direzione', needsDb
   assert.deepEqual((await g.neighborhood('alfa', 1)).sort(), ['alfa', 'beta']);
   assert.deepEqual((await g.neighborhood('alfa', 2)).sort(), ['alfa', 'beta', 'gamma']);
   assert.deepEqual((await g.neighborhood('alfa', 3)).sort(), ['alfa', 'beta', 'delta', 'gamma']);
+});
+
+test('caricamento parziale: limite, sottografo, ricerca e documenti su richiesta', needsDb, async () => {
+  await g.clearGraph();
+  // Hub collegato a tre foglie; "Isolato" senza relazioni.
+  await g.putDocument(bare('d1', 'testo lungo del thread'), {
+    entities: ['Hub', 'Foglia Uno', 'Foglia Due', 'Foglia Tre', 'Isolato'].map((name) => ({ name, type: 'Argomento', description: `desc ${name}` })),
+    relations: ['Foglia Uno', 'Foglia Due', 'Foglia Tre'].map((t) => ({ source: 'Hub', target: t, type: 'include' })),
+  });
+
+  const full = await g.getGraph();
+  assert.equal(full.meta.truncated, false);
+  assert.deepEqual([full.meta.totalNodes, full.meta.totalLinks, full.meta.totalDocuments], [5, 3, 1]);
+  assert.equal(full.documents, undefined, 'il grafo non trasporta più i documenti');
+
+  const part = await g.getGraph({ limit: 2 });
+  assert.equal(part.meta.truncated, true);
+  assert.equal(part.nodes.length, 2);
+  assert.equal(part.nodes[0].id, 'hub', 'prima le entità più collegate');
+  assert.ok(part.links.every((l) => part.nodes.some((n) => n.id === l.source) && part.nodes.some((n) => n.id === l.target)));
+
+  const sub0 = await g.getSubgraph(['foglia due', 'non-esiste']);
+  assert.deepEqual(sub0.nodes.map((n) => n.id), ['foglia due']);
+  assert.equal(sub0.links.length, 0, 'senza vicini, la relazione con Hub resta fuori');
+  const sub1 = await g.getSubgraph(['foglia due'], { hops: 1 });
+  assert.deepEqual(sub1.nodes.map((n) => n.id).sort(), ['foglia due', 'hub']);
+  assert.equal(sub1.links.length, 1);
+
+  assert.deepEqual((await g.searchEntities('foglia')).map((n) => n.id).sort(), ['foglia due', 'foglia tre', 'foglia uno']);
+  assert.equal((await g.searchEntities('HUB'))[0].id, 'hub');
+  assert.deepEqual((await g.searchEntities('desc isolato')).map((n) => n.id), ['isolato'], 'cerca anche nelle descrizioni');
+  assert.deepEqual(await g.searchEntities('hub', { exclude: 'hub' }), []);
+
+  const [meta] = await g.getDocuments(['d1', 'manca']);
+  assert.equal(meta.id, 'd1');
+  assert.equal(meta.text, undefined);
+  assert.equal((await g.getDocument('d1')).text, 'testo lungo del thread');
+  await assert.rejects(g.getDocument('manca'), /non trovato/);
 });
 
 test('backup: export/import con modifiche manuali e migrazione dal formato v1', needsDb, async () => {

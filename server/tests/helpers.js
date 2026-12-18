@@ -6,12 +6,12 @@ process.env.NEO4J_USER = process.env.NEO4J_TEST_USER || 'neo4j';
 process.env.NEO4J_PASSWORD = process.env.NEO4J_TEST_PASSWORD || 'engbrain-test';
 process.env.NEO4J_DATABASE = 'neo4j';
 
-const db = await import('../db.js');
+const db = await import('../db/index.js');
 
 let reason = null;
 try {
   await db.connect({ attempts: 1, log: () => {} });
-  await db.initSchema();
+  await db.migrate({ log: () => {} });
 } catch (err) {
   reason = `Neo4j di test non raggiungibile su ${process.env.NEO4J_URI} (${err.message}). Avvialo con: npm run db:test`;
   console.warn(`⚠ ${reason}`);

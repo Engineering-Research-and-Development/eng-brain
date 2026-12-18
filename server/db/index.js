@@ -1,9 +1,13 @@
-// Connessione a Neo4j: driver unico per processo, helper transazionali e schema.
-//
-// Configurazione da variabili d'ambiente (vedi .env.example):
-//   NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD, NEO4J_DATABASE
+// Connessione a Neo4j: driver unico per processo, helper transazionali e migrazioni dello schema.
+// Configurazione: NEO4J_URI, NEO4J_USER, NEO4J_PASSWORD, NEO4J_DATABASE (vedi config/).
 
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import neo4j from 'neo4j-driver';
+import config from '../config/index.js';
+
+const MIGRATIONS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'migrations');
 
 export const META_ID = 'engbrain';
 // Ogni scrittura sul grafo incrementa questa revisione: le cache in memoria (anche di altre
@@ -11,13 +15,11 @@ export const META_ID = 'engbrain';
 export const BUMP_REV = 'MERGE (meta:Meta {id: $metaId}) SET meta.rev = coalesce(meta.rev, 0) + 1';
 
 let driver = null;
-const database = () => process.env.NEO4J_DATABASE || 'neo4j';
+const database = () => config.neo4j.database;
 
 export function getDriver() {
   if (!driver) {
-    const uri = process.env.NEO4J_URI || 'bolt://localhost:7687';
-    const user = process.env.NEO4J_USER || 'neo4j';
-    const password = process.env.NEO4J_PASSWORD;
+    const { uri, user, password } = config.neo4j;
     if (!password) throw new Error('NEO4J_PASSWORD non impostata: copia .env.example in .env e compilalo');
     driver = neo4j.driver(uri, neo4j.auth.basic(user, password), {
       // Interi Neo4j come numeri JS: i conteggi del grafo stanno ampiamente sotto 2^53.
@@ -79,18 +81,31 @@ export async function autoCommit(cypher, params = {}) {
   }
 }
 
-const SCHEMA = [
-  'CREATE CONSTRAINT entity_key IF NOT EXISTS FOR (e:Entity) REQUIRE e.key IS UNIQUE',
-  'CREATE CONSTRAINT document_id IF NOT EXISTS FOR (d:Document) REQUIRE d.id IS UNIQUE',
-  'CREATE CONSTRAINT meta_id IF NOT EXISTS FOR (m:Meta) REQUIRE m.id IS UNIQUE',
-  'CREATE INDEX entity_merged_into IF NOT EXISTS FOR (e:Entity) ON (e.mergedInto)',
-  'CREATE INDEX relates_doc IF NOT EXISTS FOR ()-[r:RELATES]-() ON (r.doc)',
-];
+/** Istruzioni di un file .cypher: separate da ';' a fine riga, commenti '//' ignorati. */
+function statements(file) {
+  return fs.readFileSync(file, 'utf8')
+    .split('\n').filter((line) => !line.trim().startsWith('//')).join('\n')
+    .split(/;\s*(?:\n|$)/).map((s) => s.trim()).filter(Boolean);
+}
 
-/** Crea vincoli e indici (idempotente) e il nodo Meta. */
-export async function initSchema() {
-  for (const stmt of SCHEMA) await autoCommit(stmt);
-  await autoCommit('MERGE (m:Meta {id: $metaId}) ON CREATE SET m.rev = 0, m.schemaVersion = 1');
+/**
+ * Applica le migrazioni mancanti (db/migrations/NNN_nome.cypher), in ordine, e le registra
+ * come (:SchemaMigration). Neo4j non permette modifiche di schema e dati nella stessa
+ * transazione: ogni istruzione è eseguita a sé, quindi devono essere idempotenti
+ * (IF NOT EXISTS, MERGE) e una migrazione interrotta si può semplicemente rieseguire.
+ */
+export async function migrate({ log = console.log } = {}) {
+  const applied = new Set((await read('MATCH (m:SchemaMigration) RETURN m.name AS name')).map((r) => r.name));
+  for (const name of fs.readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.cypher')).sort()) {
+    if (applied.has(name)) continue;
+    try {
+      for (const stmt of statements(path.join(MIGRATIONS_DIR, name))) await autoCommit(stmt);
+    } catch (err) {
+      throw new Error(`Migrazione ${name} non riuscita: ${err.message}`);
+    }
+    await autoCommit('MERGE (m:SchemaMigration {name: $name}) ON CREATE SET m.appliedAt = datetime()', { name });
+    log(`Migrazione applicata: ${name}`);
+  }
   await autoCommit('CALL db.awaitIndexes(120)');
 }
 
@@ -103,7 +118,7 @@ export async function connect({ attempts = 30, delayMs = 2000, log = console.log
     } catch (err) {
       const fatal = /unauthorized|authentication|NEO4J_PASSWORD/i.test(`${err.code} ${err.message}`);
       if (fatal || i >= attempts) throw err;
-      if (i === 1) log(`In attesa di Neo4j su ${process.env.NEO4J_URI || 'bolt://localhost:7687'}…`);
+      if (i === 1) log(`In attesa di Neo4j su ${config.neo4j.uri}…`);
       await new Promise((r) => setTimeout(r, delayMs));
     }
   }

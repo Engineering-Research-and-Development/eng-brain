@@ -1,205 +1,97 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import express from 'express';
-import { loadConfig, publicConfig, saveConfig, SERVER_DIR } from './config.js';
-import { closeDb, connect, initSchema, read } from './db.js';
-import { chat, listModels } from './llm.js';
-import {
-  clearGraph, deleteNode, editNode, ENTITY_TYPES, exportStore, getGraph, importStore, mergeNodes, neighborhood,
-  removeDocument, shortestPath,
-} from './graphStore.js';
-import { clearIndex, indexStatus } from './embeddings.js';
-import { toGraphML } from './exporters.js';
-import { cancelJob, getActiveJob, getJob, startIngestJob } from './jobs.js';
-import { normalizeImport } from './sources.js';
-import { fetchTeamsDocuments } from './teams.js';
-import { askGraph } from './ask.js';
+import config, { SERVER_DIR } from './config/index.js';
+import { assertAuthConfig } from './auth/index.js';
+import { closeDb, connect, migrate } from './db/index.js';
+import { recoverJobs } from './services/ingest.js';
+import apiRouter from './routes/index.js';
 
-const PORT = Number(process.env.PORT || 3001);
-// Di default solo localhost: l'app non ha autenticazione. HOST=0.0.0.0 per esporla in rete.
-const HOST = process.env.HOST || '127.0.0.1';
-const app = express();
-app.use(express.json({ limit: '100mb' }));
+/**
+ * EngBrain API: knowledge graph aziendale su Neo4j, login Microsoft Entra ID.
+ * Le route stanno sotto /api/v1 (basic: pubbliche · auth: protette); in produzione lo stesso
+ * server distribuisce anche il frontend compilato (client/dist).
+ *
+ * @param {{ authConfig?: object, jwks?: object }} options  per i test: auth e chiavi locali
+ */
+export function createApp({ authConfig = config.auth, jwks } = {}) {
+  const app = express();
+  app.disable('x-powered-by');
+  app.disable('etag');
+  app.set('trust proxy', config.trustProxy);
+  app.use((req, res, next) => {
+    res.set({ 'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'no-referrer' });
+    next();
+  });
+  if (config.stage !== 'test') {
+    app.use('/api', (req, res, next) => {
+      const t0 = Date.now();
+      res.on('finish', () => console.log(`${req.method} ${req.originalUrl.split('?')[0]} ${res.statusCode} ${Date.now() - t0}ms`));
+      next();
+    });
+  }
+  app.use(express.json({ limit: config.expressLimit }));
 
-const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((err) => {
-  const status = err.httpStatus || 500;
-  if (status >= 500) console.error(`${req.method} ${req.path}:`, err);
-  res.status(status).json({ error: err.message });
-});
+  app.use('/api', apiRouter({ authConfig, jwks }));
+  app.use('/api', (req, res, next) => {
+    const error = new Error(`Nessuna route per ${req.method} ${req.originalUrl}`);
+    error.status = 404;
+    next(error);
+  });
 
-// Unisce la config LLM salvata con quella (eventualmente non salvata) inviata dal form.
-// L'API key viene sempre e solo dall'ambiente.
-async function llmFromBody(body) {
-  const saved = (await loadConfig()).llm;
-  return { ...saved, ...(body || {}), apiKey: saved.apiKey };
+  // Frontend compilato (npm run build && npm start)
+  const dist = path.join(SERVER_DIR, '..', 'client', 'dist');
+  if (fs.existsSync(dist)) {
+    app.use(express.static(dist));
+    app.get(/^(?!\/api).*/, (req, res) => res.sendFile(path.join(dist, 'index.html')));
+  }
+
+  // eslint-disable-next-line no-unused-vars
+  app.use((err, req, res, next) => {
+    const status = err.status || err.statusCode || (err.type === 'entity.parse.failed' ? 400 : 500);
+    if (status >= 500) console.error(`${req.method} ${req.originalUrl}:`, err);
+    res.status(status).json({
+      error: {
+        message: status >= 500 && config.stage === 'production' ? 'Errore interno' : err.message,
+        ...(err.details !== undefined && { details: err.details }),
+      },
+    });
+  });
+
+  return app;
 }
 
-// ---- Stato ----
-app.get('/api/health', wrap(async (req, res) => {
-  await read('RETURN 1 AS ok');
-  res.json({ ok: true, database: 'up' });
-}));
-
-// ---- Config & LLM ----
-app.get('/api/config', wrap(async (req, res) => {
-  res.json({ ...publicConfig(await loadConfig()), entityTypes: ENTITY_TYPES });
-}));
-
-app.put('/api/config', wrap(async (req, res) => {
-  res.json(publicConfig(await saveConfig(req.body)));
-}));
-
-app.post('/api/llm/models', wrap(async (req, res) => {
-  res.json({ models: await listModels(await llmFromBody(req.body)) });
-}));
-
-app.post('/api/llm/test', wrap(async (req, res) => {
-  const llm = await llmFromBody(req.body);
-  const t0 = Date.now();
-  const reply = await chat(llm, [{ role: 'user', content: 'Rispondi solo con la parola: OK' }]);
-  res.json({ ok: true, reply: reply.slice(0, 200), ms: Date.now() - t0 });
-}));
-
-// ---- Grafo ----
-app.get('/api/graph', wrap(async (req, res) => res.json(await getGraph())));
-app.delete('/api/graph', wrap(async (req, res) => {
-  await clearGraph();
-  await clearIndex();
-  res.json({ ok: true });
-}));
-
-app.get('/api/graph/path', wrap(async (req, res) => {
-  const { from, to } = req.query;
-  if (!from || !to) return res.status(400).json({ error: 'Parametri from e to obbligatori' });
-  res.json({ from, to, result: await shortestPath(String(from), String(to)) });
-}));
-app.get('/api/graph/neighborhood/:id', wrap(async (req, res) => {
-  res.json({ ids: await neighborhood(req.params.id, Number(req.query.hops) || 1) });
-}));
-
-// ---- Modifiche manuali ----
-app.patch('/api/entities/:id', wrap(async (req, res) => {
-  res.json(await editNode(req.params.id, { name: req.body.name, type: req.body.type }));
-}));
-app.post('/api/entities/:id/merge', wrap(async (req, res) => {
-  res.json(await mergeNodes(req.params.id, req.body.into));
-}));
-app.delete('/api/entities/:id', wrap(async (req, res) => {
-  await deleteNode(req.params.id);
-  res.json({ ok: true });
-}));
-app.delete('/api/documents/:id', wrap(async (req, res) => {
-  const ok = await removeDocument(req.params.id);
-  return ok ? res.json({ ok }) : res.status(404).json({ error: 'Documento non trovato' });
-}));
-
-// ---- Backup ed export ----
-const stamp = () => new Date().toISOString().slice(0, 10);
-app.get('/api/export/backup', wrap(async (req, res) => {
-  const store = await exportStore();
-  res.setHeader('Content-Disposition', `attachment; filename="engbrain-backup-${stamp()}.json"`);
-  res.json(store);
-}));
-app.get('/api/export/graphml', wrap(async (req, res) => {
-  const xml = toGraphML(await getGraph());
-  res.setHeader('Content-Type', 'application/graphml+xml; charset=utf-8');
-  res.setHeader('Content-Disposition', `attachment; filename="engbrain-${stamp()}.graphml"`);
-  res.send(xml);
-}));
-app.post('/api/import/backup', wrap(async (req, res) => {
-  if (getActiveJob()?.status === 'running') {
-    return res.status(409).json({ error: 'Un\'importazione è in corso: riprova quando è terminata' });
-  }
-  let documents;
-  try {
-    documents = await importStore(req.body);
-  } catch (err) {
-    if (!err.code) err.httpStatus = 400; // errori di formato; quelli di Neo4j restano 500
-    throw err;
-  }
-  await clearIndex();
-  res.json({ ok: true, documents });
-}));
-
-// ---- Indice semantico ----
-app.get('/api/embeddings/status', wrap(async (req, res) => res.json(await indexStatus(await loadConfig()))));
-app.post('/api/embeddings/reindex', wrap(async (req, res) => {
-  res.json(startIngestJob('Indice semantico', async () => []));
-}));
-
-// ---- Importazione ----
-app.post('/api/ingest/sample', wrap(async (req, res) => {
-  const content = fs.readFileSync(path.join(SERVER_DIR, 'sample', 'teams-export.json'), 'utf8');
-  const docs = normalizeImport(content, 'teams-export.json');
-  res.json(startIngestJob('Dati di esempio', async () => docs));
-}));
-
-app.post('/api/ingest/files', wrap(async (req, res) => {
-  const files = req.body.files || [];
-  const docs = [];
-  for (const f of files) {
-    try {
-      docs.push(...normalizeImport(f.content, f.name));
-    } catch (err) {
-      err.httpStatus = 400;
-      err.message = `${f.name}: ${err.message}`;
-      throw err;
-    }
-  }
-  if (!docs.length) return res.status(400).json({ error: 'Nessun documento trovato nei file' });
-  res.json(startIngestJob(`File: ${files.map((f) => f.name).join(', ')}`, async () => docs));
-}));
-
-app.post('/api/ingest/teams', wrap(async (req, res) => {
-  const { token, teamFilter, maxThreadsPerChannel, sinceDays } = req.body;
-  const { teams } = await loadConfig();
-  if (!token && !(teams.tenantId && teams.clientId && teams.clientSecret)) {
-    return res.status(400).json({ error: 'Fornisci un access token oppure configura Tenant ID e Client ID e imposta TEAMS_CLIENT_SECRET.' });
-  }
-  res.json(startIngestJob('Microsoft Teams', (log) => fetchTeamsDocuments({
-    ...teams, token, teamFilter, maxThreadsPerChannel, sinceDays, log,
-  })));
-}));
-
-app.get('/api/jobs/active', (req, res) => res.json(getActiveJob()));
-app.get('/api/jobs/:id', (req, res) => {
-  const job = getJob(req.params.id);
-  return job ? res.json(job) : res.status(404).json({ error: 'Job non trovato' });
-});
-app.post('/api/jobs/:id/cancel', (req, res) => res.json({ ok: cancelJob(req.params.id) }));
-
-// ---- Domande ----
-app.post('/api/ask', wrap(async (req, res) => {
-  if (!req.body.question?.trim()) return res.status(400).json({ error: 'Domanda vuota' });
-  res.json(await askGraph(req.body.question, await loadConfig()));
-}));
-
-// ---- Frontend buildato (npm run build && npm start) ----
-const dist = path.join(SERVER_DIR, '..', 'client', 'dist');
-if (fs.existsSync(dist)) {
-  app.use(express.static(dist));
-  app.get(/^(?!\/api).*/, (req, res) => res.sendFile(path.join(dist, 'index.html')));
-}
-
-// ---- Avvio ----
-try {
+/** Verifica la configurazione, attende Neo4j, applica le migrazioni e avvia il server. */
+export async function start() {
+  assertAuthConfig(config.auth, config.host);
   await connect();
-  await initSchema();
-} catch (err) {
-  console.error(`Impossibile collegarsi a Neo4j: ${err.message}`);
-  console.error('Avvia il database con "docker compose up -d" e controlla NEO4J_URI / NEO4J_PASSWORD in .env');
-  await closeDb();
-  process.exit(1);
+  await migrate();
+  await recoverJobs();
+  const app = createApp();
+  const server = await new Promise((resolve) => {
+    const s = app.listen(config.port, config.host, () => resolve(s));
+  });
+  const where = `http://${config.host === '0.0.0.0' ? 'localhost' : config.host}:${server.address().port}`;
+  console.log(`EngBrain API su ${where} · Neo4j ${config.neo4j.uri} · login: ${config.auth.mode}`);
+
+  const shutdown = (signal) => {
+    console.log(`${signal}: chiusura in corso…`);
+    server.close(() => closeDb().finally(() => process.exit(0)));
+    setTimeout(() => process.exit(1), 10_000).unref();
+  };
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+  return server;
 }
 
-const server = app.listen(PORT, HOST, () => {
-  console.log(`EngBrain server su http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT} (Neo4j ${process.env.NEO4J_URI || 'bolt://localhost:7687'})`);
-});
-
-const shutdown = (signal) => {
-  console.log(`${signal}: chiusura in corso…`);
-  server.close(() => closeDb().finally(() => process.exit(0)));
-  setTimeout(() => process.exit(1), 10_000).unref();
-};
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+if (import.meta.url === pathToFileURL(process.argv[1] || '').href) {
+  start().catch(async (error) => {
+    console.error(`Avvio non riuscito: ${error.message}`);
+    if (/Neo4j|ServiceUnavailable|NEO4J|connect/i.test(`${error.code} ${error.message}`)) {
+      console.error('Avvia il database con "npm run db:up" e controlla NEO4J_URI / NEO4J_PASSWORD in .env');
+    }
+    await closeDb();
+    process.exit(1);
+  });
+}

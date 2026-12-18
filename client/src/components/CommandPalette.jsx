@@ -5,13 +5,27 @@ import { colorOf, iconOf } from '../colors.js';
 
 const norm = (s) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 
-export default function CommandPalette({ nodes, onSelect, onClose, title, excludeId }) {
+export default function CommandPalette({ nodes, onSelect, onClose, title, excludeId, remoteSearch = null }) {
   const { t } = useTranslation();
   const [query, setQuery] = useState('');
   const [index, setIndex] = useState(0);
+  const [remote, setRemote] = useState(null); // risultati del server per `query`, se il grafo è parziale
   const listRef = useRef();
 
-  const results = useMemo(() => {
+  // Con il grafo caricato solo in parte, la ricerca vera avviene sul server (debounce 150 ms).
+  useEffect(() => {
+    setRemote(null);
+    const q = query.trim();
+    if (!remoteSearch || !q) return undefined;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      remoteSearch(q).then(({ nodes: found }) => !cancelled && setRemote(found)).catch(() => {});
+    }, 150);
+    return () => { cancelled = true; clearTimeout(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [query, Boolean(remoteSearch)]);
+
+  const local = useMemo(() => {
     const q = norm(query.trim());
     const pool = excludeId ? nodes.filter((n) => n.id !== excludeId) : nodes;
     const list = q
@@ -26,6 +40,7 @@ export default function CommandPalette({ nodes, onSelect, onClose, title, exclud
       return b.degree - a.degree;
     }).slice(0, 50);
   }, [nodes, query, excludeId]);
+  const results = remote || local;
 
   useEffect(() => {
     setIndex(0);
@@ -36,7 +51,7 @@ export default function CommandPalette({ nodes, onSelect, onClose, title, exclud
 
   const pick = (n) => {
     if (!n) return;
-    onSelect(n.id);
+    onSelect(n.id, n);
     onClose();
   };
 

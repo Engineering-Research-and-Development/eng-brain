@@ -30,7 +30,8 @@
     "zoomOut": "Verkleinern",
     "fit": "An Ansicht anpassen",
     "labels": "Beschriftungen",
-    "clearHighlight": "Hervorhebung entfernen ({{count}})"
+    "clearHighlight": "Hervorhebung entfernen ({{count}})",
+    "partial": "{{shown}} von {{total}} Entitäten angezeigt · suche oder nutze Fokus, um den Rest zu sehen"
   },
   "filters": {
     "title": "Entitätstypen",
@@ -187,7 +188,8 @@
     "hideLog": "Protokoll ausblenden",
     "cancel": "Abbrechen",
     "indexing": "Semantische Indexierung…",
-    "updated": "{{count}} aktualisiert"
+    "updated": "{{count}} aktualisiert",
+    "interrupted": "Unterbrochen"
   },
   "common": {
     "close": "Schließen",
@@ -232,5 +234,16 @@
   "source": {
     "remove": "Quelle entfernen",
     "removeConfirm": "„{{title}}“ und alles daraus Extrahierte entfernen?"
+  },
+  "auth": {
+    "error": "EngBrain kann nicht gestartet werden: {{message}}",
+    "retry": "Erneut versuchen",
+    "signOut": "Abmelden",
+    "adminOnly": "Nur für Administratoren",
+    "role": {
+      "viewer": "Leser",
+      "operator": "Operator",
+      "admin": "Administrator"
+    }
   }
 }

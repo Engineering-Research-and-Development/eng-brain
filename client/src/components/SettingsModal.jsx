@@ -232,7 +232,9 @@ export default function SettingsModal({ config, onSaved, onClose, onJobStarted, 
           <h3 className="settings-h first"><ArchiveRestore size={16} /> {t('settings.backupTitle')}</h3>
           <p className="muted small">{t('settings.backupText')}</p>
           <div className="data-actions">
-            <a className="btn" href={api.backupUrl} download><Download size={15} /> {t('settings.exportBackup')}</a>
+            <button className="btn" onClick={() => api.downloadBackup().catch((err) => setDataStatus({ kind: 'error', text: err.message }))}>
+              <Download size={15} /> {t('settings.exportBackup')}
+            </button>
             <button className="btn" onClick={() => restoreRef.current.click()}><ArchiveRestore size={15} /> {t('settings.restore')}</button>
             <input ref={restoreRef} type="file" accept=".json" hidden onChange={(e) => { restore(e.target.files[0]); e.target.value = ''; }} />
           </div>
@@ -240,7 +242,9 @@ export default function SettingsModal({ config, onSaved, onClose, onJobStarted, 
 
           <h3 className="settings-h"><Share2 size={16} /> GraphML</h3>
           <p className="muted small">{t('settings.graphmlHint')}</p>
-          <a className="btn" href={api.graphmlUrl} download><FileDown size={15} /> {t('settings.exportGraphml')}</a>
+          <button className="btn" onClick={() => api.downloadGraphml().catch((err) => setDataStatus({ kind: 'error', text: err.message }))}>
+            <FileDown size={15} /> {t('settings.exportGraphml')}
+          </button>
 
           <div className="danger-zone">
             <h3 className="settings-h"><Trash2 size={16} /> {t('settings.dangerTitle')}</h3>

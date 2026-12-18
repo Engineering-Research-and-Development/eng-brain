@@ -1,8 +1,8 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { closeDb, needsDb } from './helpers.js';
-import { read } from '../db.js';
-import { loadConfig, publicConfig, saveConfig } from '../config.js';
+import { read } from '../db/index.js';
+import { loadConfig, publicConfig, saveConfig } from '../models/Settings.js';
 
 after(closeDb);
 

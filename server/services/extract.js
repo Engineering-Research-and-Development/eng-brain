@@ -1,5 +1,5 @@
 import { chat, parseJsonLoose } from './llm.js';
-import { ENTITY_TYPES } from './graphStore.js';
+import { ENTITY_TYPES } from '../models/Graph.js';
 
 const SYSTEM_PROMPT = `Sei un motore di estrazione per un knowledge graph aziendale.
 Leggi conversazioni e documenti interni e restituisci SOLO un oggetto JSON valido, senza testo aggiuntivo.`;

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { htmlToText, normalizeImport } from '../sources.js';
-import { parseJsonLoose } from '../llm.js';
+import { htmlToText, normalizeImport } from '../services/sources.js';
+import { parseJsonLoose } from '../services/llm.js';
 
 test('parseJsonLoose tollera code fence, testo extra, <think> e virgole finali', () => {
   const raw = '<think>ragiono…</think>Ecco il risultato:\n```json\n{"entities":[{"name":"A",},],"relations":[]}\n```\nFine.';

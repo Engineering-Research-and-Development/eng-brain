@@ -33,6 +33,7 @@
   - [11. Ricerca semantica](#11-ricerca-semantica)
   - [12. Backup, ripristino ed export](#12-backup-ripristino-ed-export)
 - [Collegare Microsoft Teams](#collegare-microsoft-teams)
+- [Accesso e ruoli (Microsoft Entra ID)](#accesso-e-ruoli-microsoft-entra-id)
 - [Formati di importazione](#formati-di-importazione)
 - [Come funziona](#come-funziona)
 - [Configurazione avanzata](#configurazione-avanzata)
@@ -324,7 +325,8 @@ Serve per leggere **tutti i team** dell'organizzazione e per automatizzare le im
 1. Nel portale Azure: **Microsoft Entra ID → App registrations → New registration**.
 2. In **API permissions** aggiungi i permessi **Application** `Team.ReadBasic.All`, `Channel.ReadBasic.All` e `ChannelMessage.Read.All`, poi **Grant admin consent**.
 3. In **Certificates & secrets** crea un **client secret**.
-4. In EngBrain: **Impostazioni → Microsoft Teams**, inserisci Tenant ID, Client ID e Client secret, poi **Salva**.
+4. Metti il client secret in `.env` (`TEAMS_CLIENT_SECRET=…`) o nel tuo secret manager e riavvia il server.
+5. In EngBrain: **Impostazioni → Microsoft Teams**, inserisci Tenant ID e Client ID, poi **Salva**. Il campo del secret mostra solo se la variabile è impostata.
 
 > ⚠️ In modalità applicativa `ChannelMessage.Read.All` è una **[protected API](https://learn.microsoft.com/graph/teams-protected-apis)**: oltre al consenso dell'admin va richiesta l'abilitazione a Microsoft tramite il form dedicato.
 
@@ -335,6 +337,44 @@ Serve per leggere **tutti i team** dell'organizzazione e per automatizzare le im
 | Filtra team | Nomi (anche parziali) separati da virgola; vuoto = tutti |
 | Thread massimi per canale | Limita il volume, utile per una prima prova |
 | Solo ultimi N giorni | Considera solo i thread modificati di recente (0 = tutti) |
+
+---
+
+## Accesso e ruoli (Microsoft Entra ID)
+
+Di default (`AUTH_MODE=none`) non c'è login: chi apre l'app è un amministratore locale. Il server rifiuta di partire in questa modalità se `HOST` non è un indirizzo di loopback, quindi non si può esporre in rete per errore.
+
+Per condividere EngBrain con i colleghi attiva il login aziendale con `AUTH_MODE=entra`. Il browser accede con MSAL (flusso Authorization Code con PKCE) e manda un access token a ogni chiamata; il server ne verifica firma (JWKS di Entra), emittente, audience, tenant e scadenza.
+
+### Configurazione in Entra ID
+
+1. **App registrations → New registration**, ad esempio _EngBrain_. Annota **Application (client) ID** e **Directory (tenant) ID**.
+2. **Authentication → Add a platform → Single-page application**, con redirect URI l'indirizzo dell'app (es. `https://engbrain.azienda.it` e, per sviluppo, `http://localhost:5173`).
+3. **Expose an API**: imposta l'Application ID URI (`api://<client-id>`) e aggiungi lo scope `access_as_user`.
+4. **App roles**: crea i ruoli `EngBrain.Operator` e `EngBrain.Admin` (tipo _Users/Groups_). Facoltativo: `EngBrain.Reader`.
+5. **Enterprise applications → EngBrain → Users and groups**: assegna i ruoli a utenti o gruppi.
+6. In `.env`:
+
+   ```bash
+   AUTH_MODE=entra
+   AUTH_TENANT_ID=<directory-id>
+   AUTH_CLIENT_ID=<client-id>
+   HOST=0.0.0.0
+   ```
+
+Se preferisci due registrazioni separate (API e SPA), metti quella della SPA in `AUTH_SPA_CLIENT_ID` e concedile il permesso delegato sullo scope dell'API.
+
+### Ruoli
+
+| Ruolo | App role | Può |
+|---|---|---|
+| **Lettore** | nessuno (o `AUTH_READER_ROLE`, se impostato) | Esplorare il grafo, cercare, fare domande, esportare GraphML |
+| **Operatore** | `EngBrain.Operator` | Inoltre importare dati, correggere entità, rimuovere fonti, annullare importazioni, ricostruire l'indice semantico |
+| **Amministratore** | `EngBrain.Admin` | Inoltre modificare le impostazioni, svuotare il grafo, scaricare e ripristinare backup, leggere l'audit |
+
+Con `AUTH_READER_ROLE` impostato, chi non ha nessuno dei tre ruoli riceve 403: utile per limitare l'accesso a un gruppo invece che a tutto il tenant.
+
+Ogni operazione che modifica dati (import, correzioni, impostazioni, ripristino…) viene registrata come `(:AuditEvent)` in Neo4j con utente, ruolo, metodo, percorso, esito e durata, e scritta anche sul log del server in JSON. Gli amministratori la consultano con `GET /api/v1/auth/audit`.
 
 ---
 
@@ -414,7 +454,21 @@ flowchart LR
 - **Collegamento** usa l'algoritmo di Dijkstra di APOC (`apoc.algo.dijkstra`, con le relazioni strutturali a costo 3), **Focus** usa `apoc.path.subgraphNodes`: entrambi girano nel database, non nel browser.
 - La revisione in `:Meta.rev` cambia a ogni scrittura: il server tiene in cache il grafo aggregato e lo ricarica solo quando la revisione cambia, anche se la modifica arriva da un'altra istanza.
 
-Vincoli e indici: unicità di `Entity.key`, `Document.id` e `Meta.id`, indice su `Entity.mergedInto` e su `RELATES.doc`, più l'indice vettoriale `entity_embedding` creato al primo calcolo degli embedding.
+Altri nodi di servizio: `(:Job)` per le importazioni, `(:Lock {id:'ingest'})` per il lock globale, `(:AuditEvent)` per l'audit e `(:SchemaMigration)` per le migrazioni applicate.
+
+Vincoli e indici sono definiti nelle migrazioni `server/db/migrations/*.cypher`, applicate in ordine all'avvio e registrate in `(:SchemaMigration)`: unicità di `Entity.key`, `Document.id`, `Meta.id`, `Job.id` e `Lock.id`, indici su `Entity.mergedInto`, `RELATES.doc`, `Job.status` e `AuditEvent.at`, più l'indice vettoriale `entity_embedding` creato al primo calcolo degli embedding. Per cambiare lo schema aggiungi un nuovo file numerato con istruzioni idempotenti.
+
+### Grafo caricato a richiesta
+
+All'apertura il browser riceve al massimo `GRAPH_MAX_NODES` entità (le più collegate, 4.000 di default) e nessun testo dei thread. Quando il grafo è più grande compare l'indicazione _vista parziale_ e:
+
+- la palette comandi cerca sul server, su tutte le entità;
+- selezionare un'entità, metterla a fuoco o trovare un collegamento carica dal server i nodi che mancano, che restano visibili anche dopo un aggiornamento;
+- metadati e testo delle fonti si scaricano solo quando apri la scheda di un'entità.
+
+### Importazioni con più istanze
+
+Lo stato delle importazioni vive in Neo4j, non nella memoria del server. Un lock globale con heartbeat garantisce che giri una sola importazione alla volta anche con più istanze dietro un bilanciatore; l'avanzamento e l'annullamento sono visibili da qualunque istanza. Se l'istanza che eseguiva un job si ferma, dopo un minuto senza heartbeat il job risulta _interrotto_ e il lock si libera: rilanciando l'importazione i thread già elaborati vengono saltati. I job conclusi restano consultabili per 30 giorni.
 
 ## Configurazione avanzata
 
@@ -429,7 +483,19 @@ Le impostazioni si modificano dall'interfaccia e vengono salvate in Neo4j, così
 | `LLM_API_KEY` | — | API key del server LLM, se richiesta |
 | `TEAMS_CLIENT_SECRET` | — | Client secret dell'App Registration per Teams |
 | `PORT` | `3001` | Porta del backend |
-| `HOST` | `127.0.0.1` | Interfaccia di rete. Di default l'app è raggiungibile solo dal tuo PC; `HOST=0.0.0.0` la espone in rete (prima aggiungi un'autenticazione) |
+| `HOST` | `127.0.0.1` | Interfaccia di rete. Di default l'app è raggiungibile solo dal tuo PC; `HOST=0.0.0.0` la espone in rete e richiede `AUTH_MODE=entra` |
+| `NODE_ENV` | `development` | Con `production` gli errori interni non vengono mostrati al client |
+| `TRUST_PROXY` | `false` | `true` se il server sta dietro un reverse proxy (usa `X-Forwarded-*`) |
+| `EXPRESS_LIMIT` | `100mb` | Dimensione massima delle richieste (import di file, ripristino) |
+| `GRAPH_MAX_NODES` | `4000` | Entità inviate al browser all'apertura; le altre si caricano su richiesta |
+| `AUTH_MODE` | `none` | `none` (utente locale, solo su loopback) o `entra` |
+| `AUTH_TENANT_ID` | — | Directory (tenant) ID di Entra ID |
+| `AUTH_CLIENT_ID` | — | Client ID dell'App Registration dell'API |
+| `AUTH_SPA_CLIENT_ID` | `AUTH_CLIENT_ID` | Client ID della SPA, se registrata a parte |
+| `AUTH_AUDIENCE` | `api://<AUTH_CLIENT_ID>` | Audience attesa nel token |
+| `AUTH_SCOPE` | `<audience>/access_as_user` | Scope richiesto dal browser |
+| `AUTH_ADMIN_ROLE` · `AUTH_OPERATOR_ROLE` | `EngBrain.Admin` · `EngBrain.Operator` | App role dei ruoli amministratore e operatore |
+| `AUTH_READER_ROLE` | — | Se impostato, app role necessario anche solo per leggere |
 | `API_PORT` | `3001` | Porta del backend a cui punta il proxy di `npm run dev` |
 
 **Neo4j in produzione**: la Community Edition del `docker-compose.yml` è un'istanza singola, senza RBAC né backup a caldo. Per un ambiente di produzione usa Neo4j Enterprise (cluster, backup online, controllo degli accessi) o il servizio gestito AuraDB: basta cambiare `NEO4J_URI` e le credenziali, il codice è lo stesso. APOC Core deve essere installato.
@@ -438,53 +504,61 @@ Per ripartire da zero usa **Svuota grafo** (icona 🗑️ in alto o **Impostazio
 
 ## API REST
 
-| Metodo | Endpoint | Descrizione |
-|---|---|---|
-| `GET` | `/api/health` | Stato del server e del database |
-| `GET` | `/api/config` | Configurazione corrente (senza segreti) |
-| `PUT` | `/api/config` | Aggiorna la configurazione |
-| `POST` | `/api/llm/models` | Elenca i modelli del server LLM |
-| `POST` | `/api/llm/test` | Invia un prompt di prova |
-| `GET` | `/api/graph` | Nodi, relazioni e documenti |
-| `DELETE` | `/api/graph` | Svuota il grafo |
-| `GET` | `/api/graph/path?from=&to=` | Percorso più breve fra due entità |
-| `GET` | `/api/graph/neighborhood/:id?hops=` | Entità entro 1–3 salti |
-| `POST` | `/api/ingest/sample` | Importa i dati di esempio |
-| `POST` | `/api/ingest/files` | Importa file `{ files: [{ name, content }] }` |
-| `POST` | `/api/ingest/teams` | Importa da Teams `{ token?, teamFilter?, maxThreadsPerChannel?, sinceDays? }` |
-| `GET` | `/api/jobs/:id` · `/api/jobs/active` | Stato di un'importazione |
-| `POST` | `/api/jobs/:id/cancel` | Annulla un'importazione |
-| `POST` | `/api/ask` | Domanda al grafo `{ question }` |
-| `PATCH` | `/api/entities/:id` | Rinomina / cambia tipo `{ name?, type? }` |
-| `POST` | `/api/entities/:id/merge` | Unisce l'entità in un'altra `{ into }` |
-| `DELETE` | `/api/entities/:id` | Elimina l'entità (anche dalle importazioni future) |
-| `DELETE` | `/api/documents/:id` | Rimuove un documento e la sua estrazione |
-| `GET` | `/api/export/backup` · `/api/export/graphml` | Backup JSON · export GraphML |
-| `POST` | `/api/import/backup` | Ripristina un backup |
-| `GET` | `/api/embeddings/status` | Stato dell'indice semantico |
-| `POST` | `/api/embeddings/reindex` | Ricostruisce l'indice semantico |
+Tutte le route sono versionate sotto `/api/v1`. Quelle in `/basic` sono pubbliche; quelle in `/auth` richiedono un access token Entra ID (con `AUTH_MODE=entra`) e il ruolo indicato. Gli errori hanno sempre la forma `{ "error": { "message", "details" } }`.
+
+| Metodo | Endpoint | Ruolo | Descrizione |
+|---|---|---|---|
+| `GET` | `/api/v1/basic/health` | — | Stato del server e del database (503 se Neo4j non risponde) |
+| `GET` | `/api/v1/basic/config` | — | Configurazione del login per il browser |
+| `GET` | `/api/v1/auth/me` | lettore | Utente corrente e ruolo |
+| `GET` | `/api/v1/auth/graph` | lettore | Le entità più collegate (fino a `GRAPH_MAX_NODES`) e i totali |
+| `POST` | `/api/v1/auth/graph/subgraph` | lettore | Entità richieste ed eventuali vicini `{ ids, hops }` |
+| `GET` | `/api/v1/auth/graph/path?from=&to=` | lettore | Percorso più breve fra due entità |
+| `GET` | `/api/v1/auth/graph/neighborhood/:id?hops=` | lettore | Entità entro 1–3 salti |
+| `DELETE` | `/api/v1/auth/graph` | admin | Svuota il grafo |
+| `GET` | `/api/v1/auth/entities/search?q=` | lettore | Ricerca di entità sul server |
+| `PATCH` | `/api/v1/auth/entities/:id` | operatore | Rinomina / cambia tipo `{ name?, type? }` |
+| `POST` | `/api/v1/auth/entities/:id/merge` | operatore | Unisce l'entità in un'altra `{ into }` |
+| `DELETE` | `/api/v1/auth/entities/:id` | operatore | Elimina l'entità (anche dalle importazioni future) |
+| `POST` | `/api/v1/auth/documents/lookup` | lettore | Metadati di più documenti `{ ids }` |
+| `GET` | `/api/v1/auth/documents/:id` | lettore | Documento con il testo |
+| `DELETE` | `/api/v1/auth/documents/:id` | operatore | Rimuove un documento e la sua estrazione |
+| `POST` | `/api/v1/auth/ask` | lettore | Domanda al grafo `{ question }` |
+| `POST` | `/api/v1/auth/ingest/sample` | operatore | Importa i dati di esempio |
+| `POST` | `/api/v1/auth/ingest/files` | operatore | Importa file `{ files: [{ name, content }] }` |
+| `POST` | `/api/v1/auth/ingest/teams` | operatore | Importa da Teams `{ token?, teamFilter?, maxThreadsPerChannel?, sinceDays? }` |
+| `GET` | `/api/v1/auth/jobs/active` · `/api/v1/auth/jobs/:id` | lettore | Stato delle importazioni |
+| `POST` | `/api/v1/auth/jobs/:id/cancel` | operatore | Annulla un'importazione |
+| `GET` | `/api/v1/auth/settings` | lettore | Impostazioni (senza segreti) |
+| `PUT` | `/api/v1/auth/settings` | admin | Aggiorna le impostazioni |
+| `POST` | `/api/v1/auth/settings/llm/models` · `/llm/test` | admin | Elenca i modelli · prompt di prova |
+| `GET` | `/api/v1/auth/embeddings/status` | lettore | Stato dell'indice semantico |
+| `POST` | `/api/v1/auth/embeddings/reindex` | operatore | Ricostruisce l'indice semantico |
+| `GET` | `/api/v1/auth/data/graphml` | lettore | Export GraphML |
+| `GET` | `/api/v1/auth/data/backup` | admin | Backup JSON |
+| `POST` | `/api/v1/auth/data/restore` | admin | Ripristina un backup (409 se un'importazione è in corso) |
+| `GET` | `/api/v1/auth/audit` | admin | Ultimi eventi di audit |
 
 ## Struttura del progetto
 
 ```
 EngBrain/
 ├─ server/                 Backend Node.js (Express)
-│  ├─ index.js             API REST e avvio
-│  ├─ db.js                Driver Neo4j, transazioni, vincoli e indici
-│  ├─ config.js            Impostazioni (in Neo4j) e segreti (da variabili d'ambiente)
-│  ├─ llm.js               Client Ollama / OpenAI-compatibile
-│  ├─ extract.js           Prompt ed estrazione di entità e relazioni
-│  ├─ graphStore.js        Documenti, proiezione del grafo, correzioni, percorsi, backup
-│  ├─ embeddings.js        Indice vettoriale Neo4j incrementale
+│  ├─ index.js             App Express, gestione centralizzata degli errori, avvio e arresto
+│  ├─ config/              Configurazione dall'ambiente (server, Neo4j, auth, segreti)
+│  ├─ db/                  Driver Neo4j, transazioni e revisione del grafo
+│  │  └─ migrations/       Vincoli e indici (file .cypher numerati)
+│  ├─ auth/                Verifica dei token Entra ID e mappatura dei ruoli
+│  ├─ middlewares/         Autenticazione, controllo ruoli, audit
+│  ├─ models/              Accesso ai dati: Graph, Settings, Embedding, Job, AuditEvent
+│  ├─ routes/              /api/v1 → basic_routes (pubbliche) e secure_routes (autenticate)
+│  ├─ services/            Logica applicativa: ingest, llm, extract, sources, teams, ask, exporters, errors
 │  ├─ scripts/             Migrazione dalla versione su file JSON
-│  ├─ exporters.js         Export GraphML
-│  ├─ jobs.js              Importazioni asincrone con avanzamento
-│  ├─ sources.js           Normalizzazione export / Graph / file → documenti
-│  ├─ teams.js             Connettore Microsoft Graph
-│  ├─ ask.js               "Chiedi al grafo"
 │  ├─ sample/              Dati di esempio
-│  └─ test/                Test automatici (node:test)
+│  └─ tests/               Test automatici (node:test)
 ├─ client/src/             Frontend React (Vite)
+│  ├─ auth.js              Login Entra ID con MSAL
+│  ├─ api.js               Client dell'API con token
 │  ├─ graph/               Viste 2D (canvas) e 3D (three.js + bloom)
 │  ├─ components/          Barra in alto, pannelli, modali, palette comandi…
 │  ├─ i18n/locales/        Traduzioni it · en · es · fr · de
@@ -505,7 +579,7 @@ npm test          # test del backend (node:test)
 npm run dev       # sviluppo con ricaricamento automatico
 ```
 
-I test di integrazione girano **solo sull'istanza di test** (`NEO4J_TEST_URI`, di default `bolt://localhost:7688`) e non usano mai `NEO4J_URI`: svuotano il database a ogni test e non devono toccare i dati di lavoro. Se l'istanza di test non è attiva, quei test vengono saltati con un avviso, mentre i test unitari girano comunque. Coprono il parsing delle risposte LLM, la normalizzazione degli import, la proiezione dei documenti, la rielaborazione dei thread modificati, le correzioni manuali (anche le unioni a catena), backup/ripristino/migrazione, la ricerca per parole chiave, percorsi e vicinato in Cypher e la gestione dei segreti.
+I test di integrazione girano **solo sull'istanza di test** (`NEO4J_TEST_URI`, di default `bolt://localhost:7688`) e non usano mai `NEO4J_URI`: svuotano il database a ogni test e non devono toccare i dati di lavoro. Se l'istanza di test non è attiva, quei test vengono saltati con un avviso, mentre i test unitari girano comunque. Coprono il parsing delle risposte LLM, la normalizzazione degli import, la proiezione dei documenti, la rielaborazione dei thread modificati, le correzioni manuali (anche le unioni a catena), backup/ripristino/migrazione, la ricerca per parole chiave, percorsi e vicinato in Cypher, il caricamento parziale del grafo, la coda delle importazioni (lock, annullamento, job interrotti), la gestione dei segreti e l'autenticazione (token non validi, scaduti, di un altro tenant, permessi per ruolo).
 
 ## Privacy e sicurezza
 
@@ -513,8 +587,9 @@ I test di integrazione girano **solo sull'istanza di test** (`NEO4J_TEST_URI`, d
 - API key e client secret si leggono **solo da variabili d'ambiente** (`.env` o secret manager): non vengono salvati nel database né restituiti al browser, e l'interfaccia non può impostarli.
 - `.env` è esclusa da git. Le porte di Neo4j nel `docker-compose.yml` sono esposte solo su `127.0.0.1`.
 - Neo4j contiene il testo dei thread importati (fino a 4.000 caratteri ciascuno): proteggi il database e i suoi backup come i dati di Teams da cui provengono.
-- Il server ascolta **solo su `127.0.0.1`**: dagli altri PC della rete non è raggiungibile.
-- ⚠️ L'MVP **non ha autenticazione**: prima di esporlo in rete con `HOST=0.0.0.0` e condividerlo con i colleghi aggiungi un login (es. Microsoft Entra ID / MSAL).
+- Di default il server ascolta **solo su `127.0.0.1`**: dagli altri PC della rete non è raggiungibile.
+- Per esporre il server in rete serve il login Entra ID (`AUTH_MODE=entra`): senza, il server non parte con un `HOST` diverso da loopback. I permessi seguono gli app role assegnati in Entra ID e le modifiche sono tracciate nell'audit (vedi [Accesso e ruoli](#accesso-e-ruoli-microsoft-entra-id)).
+- Il token resta nella `sessionStorage` del browser e non sopravvive alla chiusura della scheda. Mettere il server dietro HTTPS (reverse proxy con `TRUST_PROXY=true`) è a carico dell'installazione.
 - Il grafo rende facile trovare informazioni che prima erano sparse: valuta con il tuo DPO quali team e canali importare.
 
 ## Risoluzione dei problemi
@@ -532,7 +607,10 @@ I test di integrazione girano **solo sull'istanza di test** (`NEO4J_TEST_URI`, d
 | Teams: errore 401 | Il token è scaduto: generane uno nuovo |
 | La vista 3D è vuota o lenta | Il browser non ha WebGL o l'accelerazione hardware è disattivata: usa la vista 2D |
 | Entità duplicate con nomi simili | Il merge automatico avviene per nome normalizzato: unisci a mano le varianti con **⋯ → Unisci con…** |
-| L'app non è raggiungibile da un altro PC | È voluto: il server ascolta solo su `127.0.0.1`. Vedi la variabile `HOST` |
+| L'app non è raggiungibile da un altro PC | È voluto: il server ascolta solo su `127.0.0.1`. Vedi la variabile `HOST` e [Accesso e ruoli](#accesso-e-ruoli-microsoft-entra-id) |
+| Il server non parte: "espone il server in rete senza autenticazione" | Con `HOST` diverso da loopback serve `AUTH_MODE=entra` |
+| Login Entra: errore 401 "audience" o "issuer" | Controlla `AUTH_CLIENT_ID`/`AUTH_AUDIENCE` e che lo scope richiesto sia quello dell'API (`api://<client-id>/access_as_user`) |
+| Pulsanti Importa o Impostazioni assenti | L'utente non ha l'app role `EngBrain.Operator` o `EngBrain.Admin`: assegnalo in **Enterprise applications → Users and groups** e rifai il login |
 | "Chiedi" non mostra il badge _ricerca semantica_ | Indice non costruito o modello di embedding non disponibile: **Impostazioni → Estrazione → Ricostruisci indice** |
 
 ## Limiti attuali e roadmap
@@ -547,10 +625,11 @@ I test di integrazione girano **solo sull'istanza di test** (`NEO4J_TEST_URI`, d
 - [ ] Risposte in streaming
 - [ ] Importazioni pianificate (es. ogni notte)
 - [x] Storage su database a grafo (Neo4j) con indice vettoriale
-- [ ] Caricamento del grafo a pagine o per area (oggi il browser riceve l'intero grafo)
+- [x] Caricamento del grafo a richiesta (entità più collegate all'apertura, il resto per area)
 - [ ] Ricerca per parole chiave con indice full-text di Neo4j
-- [ ] Coda delle importazioni persistente (oggi lo stato dei job è in memoria, una sola istanza alla volta)
-- [ ] Login Microsoft Entra ID e permessi per team
+- [x] Coda delle importazioni persistente in Neo4j, sicura con più istanze
+- [x] Login Microsoft Entra ID con ruoli (lettore, operatore, amministratore) e audit
+- [ ] Permessi per team e canale (vedere solo la conoscenza dei team di cui si fa parte)
 - [ ] Modifica manuale delle relazioni dalla UI
 
 ---

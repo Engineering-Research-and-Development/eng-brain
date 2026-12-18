@@ -6,6 +6,8 @@ import { useTheme } from './theme.js';
 import { usePref } from './prefs.js';
 import { colorOf } from './colors.js';
 import Graph2D from './graph/Graph2D.jsx';
+import { idOf } from './graph/useGraphData.js';
+import { signOut, authEnabled } from './auth.js';
 import TopBar from './components/TopBar.jsx';
 import FilterPanel from './components/FilterPanel.jsx';
 import Inspector from './components/Inspector.jsx';
@@ -18,7 +20,22 @@ import ImportModal from './components/ImportModal.jsx';
 import EntityEditModal from './components/EntityEditModal.jsx';
 
 const Graph3D = lazy(() => import('./graph/Graph3D.jsx'));
-const EMPTY = { nodes: [], links: [], documents: {} };
+const EMPTY = { nodes: [], links: [], meta: { totalNodes: 0, totalLinks: 0, totalDocuments: 0, truncated: false } };
+const MAX_PINNED = 2000;
+
+/**
+ * Aggiunge al grafo visualizzato una parte caricata su richiesta (entità cercate, vicinati,
+ * percorsi). Le relazioni entrano solo se entrambi gli estremi sono presenti.
+ */
+function mergeGraph(base, sub) {
+  const have = new Set(base.nodes.map((n) => n.id));
+  const nodes = [...base.nodes, ...sub.nodes.filter((n) => !have.has(n.id))];
+  const ids = new Set(nodes.map((n) => n.id));
+  const linkIds = new Set(base.links.map((l) => l.id));
+  const added = sub.links.filter((l) => !linkIds.has(l.id) && ids.has(idOf(l.source)) && ids.has(idOf(l.target)));
+  if (nodes.length === base.nodes.length && !added.length) return base;
+  return { ...base, nodes, links: [...base.links, ...added] };
+}
 
 function useWindowWidth() {
   const [width, setWidth] = useState(window.innerWidth);
@@ -54,14 +71,44 @@ export default function App() {
   const [path, setPath] = useState(null); // { from, to, result }
   const [job, setJob] = useState(null);
   const [error, setError] = useState('');
+  const [me, setMe] = useState(null);
+  // Ruoli: viewer consulta, operator importa e corregge il grafo, admin gestisce impostazioni e dati.
+  const canOperate = me?.role === 'operator' || me?.role === 'admin';
+  const canAdmin = me?.role === 'admin';
 
-  const refreshGraph = useCallback(() => api.getGraph().then(setGraph).catch((e) => setError(e.message)), []);
+  // Entità caricate su richiesta oltre al grafo iniziale: restano visibili dopo un aggiornamento.
+  const pinned = useRef(new Set());
+  const latestGraph = useRef(graph);
+  latestGraph.current = graph;
+
+  const refreshGraph = useCallback(async () => {
+    try {
+      let g = await api.getGraph();
+      if (!g.meta.truncated) pinned.current.clear();
+      else if (pinned.current.size) g = mergeGraph(g, await api.subgraph([...pinned.current].slice(-MAX_PINNED)));
+      setGraph(g);
+    } catch (e) {
+      setError(e.message);
+    }
+  }, []);
+
+  /** Garantisce che le entità (e con hops = 1 i loro vicini) siano nel grafo visualizzato. */
+  const ensureLoaded = useCallback(async (ids, hops = 0) => {
+    const g = latestGraph.current;
+    if (!g.meta.truncated || !ids.length) return;
+    const have = new Set(g.nodes.map((n) => n.id));
+    if (hops === 0 && ids.every((id) => have.has(id))) return;
+    const sub = await api.subgraph(ids, hops);
+    for (const n of sub.nodes) pinned.current.add(n.id);
+    setGraph((prev) => mergeGraph(prev, sub));
+  }, []);
 
   useEffect(() => {
     refreshGraph();
-    api.getConfig().then((cfg) => {
+    Promise.all([api.me(), api.getConfig()]).then(([user, cfg]) => {
+      setMe(user);
       setConfig(cfg);
-      if (!cfg.llm.model) setModal('settings');
+      if (user.role === 'admin' && !cfg.llm.model) setModal('settings');
     }).catch((e) => setError(t('errors.server', { message: e.message })));
     api.getActiveJob().then((j) => j?.status === 'running' && setJob(j)).catch(() => {});
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -102,21 +149,36 @@ export default function App() {
     }
     let cancelled = false;
     api.neighborhood(focusMode.id, focusMode.hops)
-      .then(({ ids }) => !cancelled && setVisibleIds(new Set(ids)))
+      .then(async ({ ids }) => {
+        await ensureLoaded(ids);
+        if (!cancelled) setVisibleIds(new Set(ids));
+      })
       .catch((e) => !cancelled && setError(e.message));
     return () => { cancelled = true; };
-  }, [focusMode, graph]);
+    // Ricalcolo quando cambia il grafo sul server (revisione), non a ogni caricamento parziale.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusMode, graph.meta, ensureLoaded]);
 
   const focus = useCallback((id) => requestAnimationFrame(() => graphRef.current?.focus(id)), []);
   const fitSoon = () => setTimeout(() => graphRef.current?.fit(), 450);
 
   const select = useCallback((id, { fly = true } = {}) => {
-    setSelectedId(id);
-    if (!id) return;
-    setRightOpen(true);
-    setRightTab('details');
-    if (fly) focus(id);
-  }, [focus]);
+    if (!id) {
+      setSelectedId(null);
+      return;
+    }
+    // Con il grafo parziale, carica l'entità e i suoi vicini prima di mostrarla.
+    ensureLoaded([id], 1).catch((e) => setError(e.message)).finally(() => {
+      setSelectedId(id);
+      setRightOpen(true);
+      setRightTab('details');
+      if (fly) focus(id);
+    });
+  }, [focus, ensureLoaded]);
+
+  const highlight = useCallback((ids) => {
+    ensureLoaded(ids).catch((e) => setError(e.message)).finally(() => setHighlightIds(ids));
+  }, [ensureLoaded]);
 
   const clearGraph = async () => {
     if (!confirm(t('top.clearConfirm'))) return;
@@ -163,13 +225,14 @@ export default function App() {
     }
   };
 
-  const onPalettePick = (targetId) => {
+  const onPalettePick = (targetId, targetNode) => {
     const { mode, node } = palette;
     if (mode === 'search') return select(targetId);
-    const target = nodesById.get(targetId);
+    const target = targetNode || nodesById.get(targetId);
     if (mode === 'path') {
       run(async () => {
         const { result } = await api.shortestPath(node.id, targetId);
+        await ensureLoaded(result ? result.nodes : [node.id, targetId]);
         setPath({ from: node.id, to: targetId, result });
         setHighlightIds(result ? result.nodes : [node.id, targetId]);
         setFocusMode(null);
@@ -236,19 +299,28 @@ export default function App() {
           <Graph2D {...graphProps} />
         )
       ) : (
-        <EmptyState llmReady={Boolean(config?.llm.model)} onConfigure={() => setModal('settings')} onImport={() => setModal('import')} />
+        <EmptyState
+          llmReady={Boolean(config?.llm.model)}
+          canEdit={canOperate}
+          onConfigure={canAdmin ? () => setModal('settings') : null}
+          onImport={() => setModal('import')}
+        />
       )}
 
       <TopBar
-        stats={{ nodes: graph.nodes.length, links: graph.links.length, docs: Object.keys(graph.documents).length }}
+        stats={{ nodes: graph.meta.totalNodes, links: graph.meta.totalLinks, docs: graph.meta.totalDocuments }}
         config={config}
         theme={theme}
+        user={me}
+        canImport={canOperate}
+        canSettings={canAdmin}
+        onSignOut={authEnabled() ? signOut : null}
         onOpenPalette={() => setPalette({ mode: 'search' })}
         onImport={() => setModal('import')}
         onSettings={() => setModal('settings')}
         onAsk={() => { setRightOpen(true); setRightTab('ask'); }}
         onClear={clearGraph}
-        canClear={hasGraph}
+        canClear={hasGraph && canAdmin}
       />
 
       {error && (
@@ -280,8 +352,9 @@ export default function App() {
               nodesById={nodesById}
               onSelect={select}
               onFocus={focus}
-              onHighlight={setHighlightIds}
+              onHighlight={highlight}
               onAction={onAction}
+              canEdit={canOperate}
               onRemoveSource={onRemoveSource}
               path={path}
               onClosePath={() => { setPath(null); setHighlightIds([]); }}
@@ -319,6 +392,11 @@ export default function App() {
                 <button className="text-btn" onClick={() => { setFocusMode(null); fitSoon(); }}>{t('focus.exit')}</button>
               </div>
             )}
+            {graph.meta.truncated && !focusNode && (
+              <div className="focus-pill glass muted small">
+                {t('view.partial', { shown: graph.nodes.length, total: graph.meta.totalNodes })}
+              </div>
+            )}
             {highlightIds.length > 0 && (
               <button className="highlight-pill glass" onClick={() => { setHighlightIds([]); setPath(null); }}>
                 <X size={14} /> {t('view.clearHighlight', { count: highlightIds.length })}
@@ -328,11 +406,13 @@ export default function App() {
         </>
       )}
 
-      {job && <JobToast job={job} onUpdate={setJob} onProgress={refreshGraph} onClose={() => setJob(null)} />}
+      {job && <JobToast job={job} canCancel={canOperate} onUpdate={setJob} onProgress={refreshGraph} onClose={() => setJob(null)} />}
 
       {palette && (
         <CommandPalette
           nodes={graph.nodes}
+          // Con il grafo parziale la ricerca avviene sul server, su tutte le entità.
+          remoteSearch={graph.meta.truncated ? (q) => api.searchEntities(q, { exclude: palette.node?.id }) : null}
           title={paletteTitle}
           excludeId={palette.node?.id}
           onSelect={onPalettePick}
@@ -352,7 +432,7 @@ export default function App() {
         />
       )}
 
-      {modal === 'settings' && config && (
+      {modal === 'settings' && config && canAdmin && (
         <SettingsModal
           config={config}
           onSaved={setConfig}
@@ -363,11 +443,11 @@ export default function App() {
           hasGraph={hasGraph}
         />
       )}
-      {modal === 'import' && (
+      {modal === 'import' && canOperate && (
         <ImportModal
           config={config}
           onStarted={(j) => { setJob(j); setModal(null); }}
-          onOpenSettings={() => setModal('settings')}
+          onOpenSettings={canAdmin ? () => setModal('settings') : null}
           onClose={() => setModal(null)}
         />
       )}

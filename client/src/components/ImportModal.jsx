@@ -45,7 +45,7 @@ export default function ImportModal({ config, onStarted, onOpenSettings, onClose
       {!config?.llm.model && (
         <div className="callout warn">
           <TriangleAlert size={16} /> <span className="grow">{t('import.noModel')}</span>
-          <button className="text-btn" onClick={onOpenSettings}>{t('import.configureNow')}</button>
+          {onOpenSettings && <button className="text-btn" onClick={onOpenSettings}>{t('import.configureNow')}</button>}
         </div>
       )}
 

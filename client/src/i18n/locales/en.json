@@ -30,7 +30,8 @@
     "zoomOut": "Zoom out",
     "fit": "Fit to view",
     "labels": "Labels",
-    "clearHighlight": "Clear highlight ({{count}})"
+    "clearHighlight": "Clear highlight ({{count}})",
+    "partial": "Showing {{shown}} of {{total}} entities · search or use Focus to see the rest"
   },
   "filters": {
     "title": "Entity types",
@@ -187,7 +188,8 @@
     "hideLog": "Hide log",
     "cancel": "Cancel",
     "indexing": "Semantic indexing…",
-    "updated": "{{count}} updated"
+    "updated": "{{count}} updated",
+    "interrupted": "Interrupted"
   },
   "common": {
     "close": "Close",
@@ -232,5 +234,16 @@
   "source": {
     "remove": "Remove source",
     "removeConfirm": "Remove “{{title}}” and everything extracted from it?"
+  },
+  "auth": {
+    "error": "Cannot start EngBrain: {{message}}",
+    "retry": "Retry",
+    "signOut": "Sign out",
+    "adminOnly": "Administrators only",
+    "role": {
+      "viewer": "Viewer",
+      "operator": "Operator",
+      "admin": "Administrator"
+    }
   }
 }
