@@ -98,6 +98,21 @@ npm run dev
 
 Apri **http://localhost:5173**. Il backend gira sulla porta `3001`; Vite fa da proxy per le chiamate `/api`. Il browser di Neo4j è su **http://localhost:7474** (utente `neo4j`, password da `.env`). All'avvio il server attende Neo4j fino a un minuto e crea da solo vincoli e indici.
 
+### Demo senza LLM
+
+Per vedere subito EngBrain al lavoro, senza installare un modello:
+
+```bash
+npm run db:seed            # carica i 12 thread di esempio con estrazioni già pronte
+npm run db:seed -- --reset # come sopra, ma prima svuota il grafo
+```
+
+In pochi secondi il grafo contiene un'azienda fittizia: 3 team, 7 canali, 11 persone, progetti come _Progetto Atlas_ e _Digital Twin Idrotec_, clienti, tecnologie e decisioni (circa 74 entità e 114 relazioni). Puoi esplorarlo in 2D e 3D, cercare, aprire le schede con le fonti, correggere entità, trovare collegamenti (prova _Luca Ferri_ → _Roberto Villa_) e usare il focus. Le estrazioni sono in `server/sample/demo-extractions.js`, scritte a mano nello stesso formato prodotto dall'LLM. **Chiedi al grafo** e la ricerca semantica richiedono comunque un LLM configurato.
+
+Il pulsante **Importa → Dati di esempio** dell'interfaccia carica gli stessi thread, ma li fa elaborare dal tuo LLM.
+
+### Migrazione dalla versione su file
+
 Arrivi da una versione che salvava i dati in `server/data/`? Esegui una volta `npm run migrate:json`: importa grafo, correzioni e impostazioni in Neo4j. I segreti presenti in `config.json` non vengono copiati: lo script ti indica quali spostare in `.env`.
 
 Per l'uso "di produzione" (una sola porta, frontend già compilato):
@@ -553,8 +568,8 @@ EngBrain/
 │  ├─ models/              Accesso ai dati: Graph, Settings, Embedding, Job, AuditEvent
 │  ├─ routes/              /api/v1 → basic_routes (pubbliche) e secure_routes (autenticate)
 │  ├─ services/            Logica applicativa: ingest, llm, extract, sources, teams, ask, exporters, errors
-│  ├─ scripts/             Migrazione dalla versione su file JSON
-│  ├─ sample/              Dati di esempio
+│  ├─ scripts/             Dati demo (seed-demo.js) e migrazione dalla versione su file JSON
+│  ├─ sample/              Dati di esempio ed estrazioni precalcolate per la demo
 │  └─ tests/               Test automatici (node:test)
 ├─ client/src/             Frontend React (Vite)
 │  ├─ auth.js              Login Entra ID con MSAL
@@ -577,6 +592,7 @@ EngBrain/
 npm run db:test   # avvia l'istanza Neo4j dedicata ai test (porta 7688, nessun volume persistente)
 npm test          # test del backend (node:test)
 npm run dev       # sviluppo con ricaricamento automatico
+npm run db:seed   # dati demo nel database di lavoro (non in quello dei test)
 ```
 
 I test di integrazione girano **solo sull'istanza di test** (`NEO4J_TEST_URI`, di default `bolt://localhost:7688`) e non usano mai `NEO4J_URI`: svuotano il database a ogni test e non devono toccare i dati di lavoro. Se l'istanza di test non è attiva, quei test vengono saltati con un avviso, mentre i test unitari girano comunque. Coprono il parsing delle risposte LLM, la normalizzazione degli import, la proiezione dei documenti, la rielaborazione dei thread modificati, le correzioni manuali (anche le unioni a catena), backup/ripristino/migrazione, la ricerca per parole chiave, percorsi e vicinato in Cypher, il caricamento parziale del grafo, la coda delle importazioni (lock, annullamento, job interrotti), la gestione dei segreti e l'autenticazione (token non validi, scaduti, di un altro tenant, permessi per ruolo).

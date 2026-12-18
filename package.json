@@ -11,6 +11,7 @@
     "db:up": "docker compose up -d --wait neo4j",
     "db:down": "docker compose down",
     "db:test": "docker compose --profile test up -d --wait neo4j-test",
+    "db:seed": "node --env-file-if-exists=.env server/scripts/seed-demo.js",
     "migrate:json": "node --env-file-if-exists=.env server/scripts/migrate-json.js",
     "test": "node --test --test-concurrency=1 \"server/tests/*.test.js\""
   },
