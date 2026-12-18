@@ -80,7 +80,8 @@ Il risultato è un grafo navigabile e interrogabile, in cui ogni informazione è
 
 ## Requisiti
 
-- **Node.js 20+** (testato con Node 23)
+- **Node.js 22.9+** (testato con Node 23)
+- **Neo4j 5.26+ con APOC**: il modo più semplice è **Docker** con il `docker-compose.yml` incluso
 - Un **LLM** raggiungibile via HTTP. La strada più semplice è [Ollama](https://ollama.com) sul tuo PC.
 - Browser moderno (Edge, Chrome, Firefox, Safari) con WebGL per la vista 3D
 - _Facoltativo:_ accesso a Microsoft Graph per leggere Teams (vedi [Collegare Microsoft Teams](#collegare-microsoft-teams))
@@ -89,10 +90,14 @@ Il risultato è un grafo navigabile e interrogabile, in cui ogni informazione è
 
 ```bash
 npm install
+cp .env.example .env   # imposta almeno NEO4J_PASSWORD (e i segreti, se servono)
+npm run db:up          # avvia Neo4j in Docker e attende che sia pronto
 npm run dev
 ```
 
-Apri **http://localhost:5173**. Il backend gira sulla porta `3001`; Vite fa da proxy per le chiamate `/api`.
+Apri **http://localhost:5173**. Il backend gira sulla porta `3001`; Vite fa da proxy per le chiamate `/api`. Il browser di Neo4j è su **http://localhost:7474** (utente `neo4j`, password da `.env`). All'avvio il server attende Neo4j fino a un minuto e crea da solo vincoli e indici.
+
+Arrivi da una versione che salvava i dati in `server/data/`? Esegui una volta `npm run migrate:json`: importa grafo, correzioni e impostazioni in Neo4j. I segreti presenti in `config.json` non vengono copiati: lo script ti indica quali spostare in `.env`.
 
 Per l'uso "di produzione" (una sola porta, frontend già compilato):
 
@@ -378,7 +383,7 @@ flowchart LR
     N --> S[Nodi strutturali<br/>Team · Canale · Autori]
     N --> X[Estrazione con LLM<br/>entità + relazioni]
     X --> M[Merge e deduplica<br/>nome normalizzato · alias · voto sul tipo]
-    S --> G[(Knowledge graph<br/>graph.json)]
+    S --> G[(Knowledge graph<br/>Neo4j)]
     M --> G
     G --> UI[Web app React<br/>2D · 3D · ricerca]
     G --> Q[Chiedi al grafo<br/>retrieval + LLM]
@@ -389,21 +394,45 @@ flowchart LR
 2. **Struttura**: team, canali e autori diventano nodi senza bisogno dell'LLM (_Persona → attivo in → Canale → parte di → Team_).
 3. **Estrazione**: il testo, diviso in blocchi, viene inviato al tuo LLM con un prompt che chiede entità e relazioni in JSON. Il parser tollera code fence, testo extra e virgole finali.
 4. **Merge**: le entità con lo stesso nome normalizzato (senza maiuscole, accenti e punteggiatura) vengono unite. Il tipo finale è quello indicato più spesso dai vari thread; descrizioni e fonti si accumulano.
-5. **Correzioni**: rinomine, cambi di tipo, unioni ed eliminazioni sono salvate a parte e applicate ogni volta che il grafo viene ricostruito.
-6. **Domande**: le entità vengono cercate per parole chiave e, se attiva, per similarità semantica; si espande il vicinato e si recuperano i thread più citati; l'LLM risponde usando solo questo contesto.
+5. **Correzioni**: rinomine, cambi di tipo, unioni ed eliminazioni sono salvate come proprietà delle entità e applicate anche alle importazioni future.
+6. **Domande**: le entità vengono cercate per parole chiave e, se attiva, per similarità semantica (indice vettoriale di Neo4j); si espande il vicinato e si recuperano i thread più citati; l'LLM risponde usando solo questo contesto.
 
-L'archivio salva **i documenti con la loro estrazione**, non il grafo finale: nodi e relazioni vengono ricalcolati quando qualcosa cambia. Per questo un thread può essere rielaborato o rimosso in modo pulito, senza lasciare residui.
+### Modello dati in Neo4j
+
+```
+(:Document {id, title, team, channel, authors, date, url, text, hash, extraction})
+    -[:MENTIONS {name, type, weight, description}]->
+(:Entity {key, editName?, editType?, deleted?, mergedInto?, embedding?})
+    -[:RELATES {type, doc, count, cost}]->
+(:Entity)
+(:Meta {id: 'engbrain', rev, config, embeddingModel, embeddingDims})
+```
+
+- `:Document` è la **fonte di verità**: il thread e l'estrazione grezza dell'LLM. Backup e ripristino partono da qui.
+- `MENTIONS` e `RELATES` sono la **proiezione interrogabile** di ogni documento. Rielaborare o rimuovere un thread sostituisce solo la sua proiezione, in un'unica transazione, senza lasciare residui. Ogni relazione ricorda il documento da cui proviene.
+- Nome, tipo e descrizioni di un'entità si ricavano per voto dalle sue menzioni. Le correzioni manuali (`editName`, `editType`, `deleted`, `mergedInto`) hanno la precedenza e sopravvivono alle reimportazioni.
+- **Collegamento** usa l'algoritmo di Dijkstra di APOC (`apoc.algo.dijkstra`, con le relazioni strutturali a costo 3), **Focus** usa `apoc.path.subgraphNodes`: entrambi girano nel database, non nel browser.
+- La revisione in `:Meta.rev` cambia a ogni scrittura: il server tiene in cache il grafo aggregato e lo ricarica solo quando la revisione cambia, anche se la modifica arriva da un'altra istanza.
+
+Vincoli e indici: unicità di `Entity.key`, `Document.id` e `Meta.id`, indice su `Entity.mergedInto` e su `RELATES.doc`, più l'indice vettoriale `entity_embedding` creato al primo calcolo degli embedding.
 
 ## Configurazione avanzata
 
-La configurazione si fa dall'interfaccia e viene salvata in `server/data/config.json`. Variabili d'ambiente disponibili:
+Le impostazioni si modificano dall'interfaccia e vengono salvate in Neo4j, così più istanze del server condividono la stessa configurazione. **I segreti non passano mai dall'interfaccia né dal database**: si leggono solo dalle variabili d'ambiente. `npm run dev` e `npm start` caricano automaticamente il file `.env`; le variabili già presenti nell'ambiente hanno la precedenza, quindi in produzione puoi iniettarle da un secret manager (es. Azure Key Vault).
 
 | Variabile | Default | Descrizione |
 |---|---|---|
+| `NEO4J_URI` | `bolt://localhost:7687` | Indirizzo di Neo4j (anche `neo4j+s://…` per AuraDB o un cluster con TLS) |
+| `NEO4J_USER` | `neo4j` | Utente Neo4j |
+| `NEO4J_PASSWORD` | — | Password Neo4j (**obbligatoria**) |
+| `NEO4J_DATABASE` | `neo4j` | Database da usare |
+| `LLM_API_KEY` | — | API key del server LLM, se richiesta |
+| `TEAMS_CLIENT_SECRET` | — | Client secret dell'App Registration per Teams |
 | `PORT` | `3001` | Porta del backend |
 | `HOST` | `127.0.0.1` | Interfaccia di rete. Di default l'app è raggiungibile solo dal tuo PC; `HOST=0.0.0.0` la espone in rete (prima aggiungi un'autenticazione) |
-| `ENGBRAIN_DATA_DIR` | `server/data` | Cartella di configurazione, grafo e indice semantico (utile per più istanze o per un volume Docker) |
 | `API_PORT` | `3001` | Porta del backend a cui punta il proxy di `npm run dev` |
+
+**Neo4j in produzione**: la Community Edition del `docker-compose.yml` è un'istanza singola, senza RBAC né backup a caldo. Per un ambiente di produzione usa Neo4j Enterprise (cluster, backup online, controllo degli accessi) o il servizio gestito AuraDB: basta cambiare `NEO4J_URI` e le credenziali, il codice è lo stesso. APOC Core deve essere installato.
 
 Per ripartire da zero usa **Svuota grafo** (icona 🗑️ in alto o **Impostazioni → Dati**); la configurazione resta intatta.
 
@@ -411,12 +440,15 @@ Per ripartire da zero usa **Svuota grafo** (icona 🗑️ in alto o **Impostazio
 
 | Metodo | Endpoint | Descrizione |
 |---|---|---|
+| `GET` | `/api/health` | Stato del server e del database |
 | `GET` | `/api/config` | Configurazione corrente (senza segreti) |
 | `PUT` | `/api/config` | Aggiorna la configurazione |
 | `POST` | `/api/llm/models` | Elenca i modelli del server LLM |
 | `POST` | `/api/llm/test` | Invia un prompt di prova |
 | `GET` | `/api/graph` | Nodi, relazioni e documenti |
 | `DELETE` | `/api/graph` | Svuota il grafo |
+| `GET` | `/api/graph/path?from=&to=` | Percorso più breve fra due entità |
+| `GET` | `/api/graph/neighborhood/:id?hops=` | Entità entro 1–3 salti |
 | `POST` | `/api/ingest/sample` | Importa i dati di esempio |
 | `POST` | `/api/ingest/files` | Importa file `{ files: [{ name, content }] }` |
 | `POST` | `/api/ingest/teams` | Importa da Teams `{ token?, teamFilter?, maxThreadsPerChannel?, sinceDays? }` |
@@ -437,11 +469,14 @@ Per ripartire da zero usa **Svuota grafo** (icona 🗑️ in alto o **Impostazio
 ```
 EngBrain/
 ├─ server/                 Backend Node.js (Express)
-│  ├─ index.js             API REST
+│  ├─ index.js             API REST e avvio
+│  ├─ db.js                Driver Neo4j, transazioni, vincoli e indici
+│  ├─ config.js            Impostazioni (in Neo4j) e segreti (da variabili d'ambiente)
 │  ├─ llm.js               Client Ollama / OpenAI-compatibile
 │  ├─ extract.js           Prompt ed estrazione di entità e relazioni
-│  ├─ graphStore.js        Documenti + correzioni → grafo derivato, persistenza, migrazione
-│  ├─ embeddings.js        Indice semantico incrementale
+│  ├─ graphStore.js        Documenti, proiezione del grafo, correzioni, percorsi, backup
+│  ├─ embeddings.js        Indice vettoriale Neo4j incrementale
+│  ├─ scripts/             Migrazione dalla versione su file JSON
 │  ├─ exporters.js         Export GraphML
 │  ├─ jobs.js              Importazioni asincrone con avanzamento
 │  ├─ sources.js           Normalizzazione export / Graph / file → documenti
@@ -450,12 +485,14 @@ EngBrain/
 │  ├─ sample/              Dati di esempio
 │  └─ test/                Test automatici (node:test)
 ├─ client/src/             Frontend React (Vite)
-│  ├─ graph/               Viste 2D (canvas) e 3D (three.js + bloom), percorsi e vicinato
+│  ├─ graph/               Viste 2D (canvas) e 3D (three.js + bloom)
 │  ├─ components/          Barra in alto, pannelli, modali, palette comandi…
 │  ├─ i18n/locales/        Traduzioni it · en · es · fr · de
 │  ├─ theme.js             Tema chiaro / scuro / sistema
 │  └─ styles.css           Design system (token, vetro, animazioni)
-└─ docs/                   Logo, banner e screenshot di questo README
+├─ docs/                   Logo, banner e screenshot di questo README
+├─ docker-compose.yml      Neo4j di lavoro e istanza separata per i test
+└─ .env.example            Modello delle variabili d'ambiente
 ```
 
 **Aggiungere una lingua**: copia `client/src/i18n/locales/en.json` in un nuovo file (es. `pt.json`), traduci i valori e registrala in `client/src/i18n/index.js` (`resources` e `LANGUAGES`).
@@ -463,17 +500,19 @@ EngBrain/
 ## Sviluppo e test
 
 ```bash
-npm test        # test del backend e degli algoritmi del grafo (node:test, nessuna dipendenza extra)
-npm run dev     # sviluppo con ricaricamento automatico
+npm run db:test   # avvia l'istanza Neo4j dedicata ai test (porta 7688, nessun volume persistente)
+npm test          # test del backend (node:test)
+npm run dev       # sviluppo con ricaricamento automatico
 ```
 
-I test usano un archivio temporaneo e non toccano i dati in `server/data/`. Coprono il parsing delle risposte LLM, la normalizzazione degli import, la costruzione del grafo, la rielaborazione dei thread modificati, le correzioni manuali, backup/ripristino/migrazione, la ricerca per parole chiave, i percorsi e il vicinato.
+I test di integrazione girano **solo sull'istanza di test** (`NEO4J_TEST_URI`, di default `bolt://localhost:7688`) e non usano mai `NEO4J_URI`: svuotano il database a ogni test e non devono toccare i dati di lavoro. Se l'istanza di test non è attiva, quei test vengono saltati con un avviso, mentre i test unitari girano comunque. Coprono il parsing delle risposte LLM, la normalizzazione degli import, la proiezione dei documenti, la rielaborazione dei thread modificati, le correzioni manuali (anche le unioni a catena), backup/ripristino/migrazione, la ricerca per parole chiave, percorsi e vicinato in Cypher e la gestione dei segreti.
 
 ## Privacy e sicurezza
 
 - **Nessun dato verso servizi esterni**: testi e domande vanno solo all'LLM che configuri tu. Il token Microsoft viene usato esclusivamente per chiamare Microsoft Graph.
-- API key e client secret restano sul server (`server/data/config.json`) e non vengono mai restituiti al browser.
-- `server/data/` è esclusa da git: non committare grafo e configurazione.
+- API key e client secret si leggono **solo da variabili d'ambiente** (`.env` o secret manager): non vengono salvati nel database né restituiti al browser, e l'interfaccia non può impostarli.
+- `.env` è esclusa da git. Le porte di Neo4j nel `docker-compose.yml` sono esposte solo su `127.0.0.1`.
+- Neo4j contiene il testo dei thread importati (fino a 4.000 caratteri ciascuno): proteggi il database e i suoi backup come i dati di Teams da cui provengono.
 - Il server ascolta **solo su `127.0.0.1`**: dagli altri PC della rete non è raggiungibile.
 - ⚠️ L'MVP **non ha autenticazione**: prima di esporlo in rete con `HOST=0.0.0.0` e condividerlo con i colleghi aggiungi un login (es. Microsoft Entra ID / MSAL).
 - Il grafo rende facile trovare informazioni che prima erano sparse: valuta con il tuo DPO quali team e canali importare.
@@ -482,6 +521,8 @@ I test usano un archivio temporaneo e non toccano i dati in `server/data/`. Copr
 
 | Problema | Soluzione |
 |---|---|
+| "Impossibile collegarsi a Neo4j" all'avvio | Avvia il database con `npm run db:up` e controlla `NEO4J_URI` e `NEO4J_PASSWORD` in `.env`. Se hai cambiato la password dopo il primo avvio del container, quella vecchia resta valida: ricrea il volume con `docker compose down -v` (cancella i dati) |
+| Errore `apoc.…` "no procedure with the name" | Il plugin APOC non è installato sull'istanza Neo4j: nel compose è già incluso, su altre installazioni va aggiunto APOC Core |
 | "Impossibile contattare http://localhost:11434" | L'LLM non è avviato o l'URL è sbagliato. Con Ollama: `ollama serve` e `ollama list` |
 | Errore 400 durante l'estrazione con LM Studio o altri server | Disattiva **Forza output JSON** nelle impostazioni |
 | "La risposta del modello non contiene JSON" | Il modello è troppo piccolo o non segue le istruzioni: prova un modello più grande o abbassa la temperatura |
@@ -505,7 +546,10 @@ I test usano un archivio temporaneo e non toccano i dati in `server/data/`. Copr
 - [ ] Filtro temporale (com'era la conoscenza a una certa data)
 - [ ] Risposte in streaming
 - [ ] Importazioni pianificate (es. ogni notte)
-- [ ] Storage su database a grafo (Neo4j) per volumi elevati
+- [x] Storage su database a grafo (Neo4j) con indice vettoriale
+- [ ] Caricamento del grafo a pagine o per area (oggi il browser riceve l'intero grafo)
+- [ ] Ricerca per parole chiave con indice full-text di Neo4j
+- [ ] Coda delle importazioni persistente (oggi lo stato dei job è in memoria, una sola istanza alla volta)
 - [ ] Login Microsoft Entra ID e permessi per team
 - [ ] Modifica manuale delle relazioni dalla UI
 

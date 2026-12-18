@@ -5,13 +5,18 @@
   "description": "Knowledge graph aziendale costruito dalle conversazioni Microsoft Teams, con LLM locale.",
   "type": "module",
   "scripts": {
-    "dev": "concurrently -n server,client -c blue,magenta \"node --watch server/index.js\" \"vite\"",
+    "dev": "concurrently -n server,client -c blue,magenta \"node --env-file-if-exists=.env --watch server/index.js\" \"vite\"",
     "build": "vite build",
-    "start": "node server/index.js",
-    "test": "node --test \"server/test/*.test.js\" \"client/src/**/*.test.js\""
+    "start": "node --env-file-if-exists=.env server/index.js",
+    "db:up": "docker compose up -d --wait neo4j",
+    "db:down": "docker compose down",
+    "db:test": "docker compose --profile test up -d --wait neo4j-test",
+    "migrate:json": "node --env-file-if-exists=.env server/scripts/migrate-json.js",
+    "test": "node --test --test-concurrency=1 \"server/test/*.test.js\""
   },
   "dependencies": {
-    "express": "^4.22.3"
+    "express": "^4.22.3",
+    "neo4j-driver": "^5.28.3"
   },
   "devDependencies": {
     "@fontsource-variable/inter": "^5.3.0",

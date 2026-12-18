@@ -1,0 +1,50 @@
+# Neo4j per EngBrain.
+#   docker compose up -d                     → database di lavoro (bolt://localhost:7687, browser http://localhost:7474)
+#   docker compose --profile test up -d      → anche l'istanza usa-e-getta per i test (bolt://localhost:7688)
+# Le credenziali vengono da .env (vedi .env.example). Le porte sono esposte solo su localhost.
+name: engbrain
+
+services:
+  neo4j:
+    image: neo4j:5.26-community
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?Imposta NEO4J_PASSWORD nel file .env}
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_server_memory_heap_initial__size: 512m
+      NEO4J_server_memory_heap_max__size: 2G
+      NEO4J_server_memory_pagecache_size: 1G
+    volumes:
+      - neo4j-data:/data
+      - neo4j-logs:/logs
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:7474 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 10s
+
+  # Istanza separata per i test automatici: i test svuotano il database, quindi non devono
+  # mai girare contro quello di lavoro. Nessun volume persistente.
+  neo4j-test:
+    profiles: ["test"]
+    image: neo4j:5.26-community
+    ports:
+      - "127.0.0.1:7688:7687"
+    environment:
+      NEO4J_AUTH: neo4j/engbrain-test
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_server_memory_heap_max__size: 1G
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:7474 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 10s
+
+volumes:
+  neo4j-data:
+  neo4j-logs:

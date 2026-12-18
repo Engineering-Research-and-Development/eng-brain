@@ -6,7 +6,6 @@ import { useTheme } from './theme.js';
 import { usePref } from './prefs.js';
 import { colorOf } from './colors.js';
 import Graph2D from './graph/Graph2D.jsx';
-import { neighborhood, shortestPath } from './graph/paths.js';
 import TopBar from './components/TopBar.jsx';
 import FilterPanel from './components/FilterPanel.jsx';
 import Inspector from './components/Inspector.jsx';
@@ -94,10 +93,19 @@ export default function App() {
     if (path && (!nodesById.has(path.from) || !nodesById.has(path.to))) setPath(null);
   }, [nodesById, selectedId, focusMode, path]);
 
-  const visibleIds = useMemo(
-    () => (focusMode ? neighborhood(graph.links, focusMode.id, focusMode.hops) : null),
-    [focusMode, graph],
-  );
+  // Il vicinato viene calcolato da Neo4j; si ricarica quando cambiano focus, salti o grafo.
+  const [visibleIds, setVisibleIds] = useState(null);
+  useEffect(() => {
+    if (!focusMode) {
+      setVisibleIds(null);
+      return undefined;
+    }
+    let cancelled = false;
+    api.neighborhood(focusMode.id, focusMode.hops)
+      .then(({ ids }) => !cancelled && setVisibleIds(new Set(ids)))
+      .catch((e) => !cancelled && setError(e.message));
+    return () => { cancelled = true; };
+  }, [focusMode, graph]);
 
   const focus = useCallback((id) => requestAnimationFrame(() => graphRef.current?.focus(id)), []);
   const fitSoon = () => setTimeout(() => graphRef.current?.fit(), 450);
@@ -160,13 +168,15 @@ export default function App() {
     if (mode === 'search') return select(targetId);
     const target = nodesById.get(targetId);
     if (mode === 'path') {
-      const result = shortestPath(graph.links, node.id, targetId);
-      setPath({ from: node.id, to: targetId, result });
-      setHighlightIds(result ? result.nodes : [node.id, targetId]);
-      setFocusMode(null);
-      setRightOpen(true);
-      setRightTab('details');
-      fitSoon();
+      run(async () => {
+        const { result } = await api.shortestPath(node.id, targetId);
+        setPath({ from: node.id, to: targetId, result });
+        setHighlightIds(result ? result.nodes : [node.id, targetId]);
+        setFocusMode(null);
+        setRightOpen(true);
+        setRightTab('details');
+        fitSoon();
+      });
     } else if (mode === 'merge') {
       if (!confirm(t('entity.mergeConfirm', { from: node.name, to: target.name }))) return;
       run(async () => {

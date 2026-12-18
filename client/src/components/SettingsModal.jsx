@@ -138,7 +138,9 @@ export default function SettingsModal({ config, onSaved, onClose, onJobStarted, 
             </label>
             <label className="field">
               <span>{t('settings.apiKey')} <em>{config.llm.hasApiKey ? `· ${t('settings.saved')}` : `· ${t('settings.optional')}`}</em></span>
-              <input type="password" value={llm.apiKey} onChange={(e) => setL({ apiKey: e.target.value })} placeholder={config.llm.hasApiKey ? '••••••••' : ''} />
+              {/* I segreti si impostano solo lato server (variabile d'ambiente), mai dall'interfaccia. */}
+              <input className="mono" disabled value="" title="LLM_API_KEY"
+                placeholder={config.llm.hasApiKey ? '•••••••• (LLM_API_KEY)' : 'LLM_API_KEY (.env)'} />
             </label>
             <label className="field">
               <span>{t('settings.model')}</span>
@@ -264,7 +266,8 @@ export default function SettingsModal({ config, onSaved, onClose, onJobStarted, 
             </label>
             <label className="field full">
               <span>{t('settings.clientSecret')} {config.teams.hasClientSecret && <em>· {t('settings.saved')}</em>}</span>
-              <input type="password" value={teams.clientSecret} onChange={(e) => setTeams((s) => ({ ...s, clientSecret: e.target.value }))} placeholder={config.teams.hasClientSecret ? '••••••••' : ''} />
+              <input className="mono" disabled value="" title="TEAMS_CLIENT_SECRET"
+                placeholder={config.teams.hasClientSecret ? '•••••••• (TEAMS_CLIENT_SECRET)' : 'TEAMS_CLIENT_SECRET (.env)'} />
             </label>
           </div>
         </div>

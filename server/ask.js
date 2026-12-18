@@ -32,7 +32,7 @@ export function keywordSearch(nodes, question) {
 }
 
 export async function askGraph(question, config) {
-  const { nodes, nodesById, links, documents } = getDerived();
+  const { nodes, nodesById, links, documents } = await getDerived();
   if (!nodes.length) throw new Error('Il grafo è vuoto: importa prima qualche dato.');
 
   const keyword = keywordSearch(nodes, question).slice(0, 8).map((x) => x.id);

@@ -1,21 +1,29 @@
-// Archivio del knowledge graph.
+// Archivio del knowledge graph su Neo4j.
 //
-// Lo stato persistito è composto da:
-//  - documents: ogni documento con la propria estrazione (entità + relazioni);
-//  - edits: modifiche manuali (rinomina, cambio tipo, eliminazione, unione di entità).
-// Nodi e relazioni sono DERIVATI da questi dati e ricalcolati quando cambiano. Così un thread
-// aggiornato o rimosso viene rielaborato in modo pulito e le modifiche manuali sopravvivono
-// alle importazioni successive.
+// Modello:
+//   (:Document {id, title, team, channel, authors, date, url, text, hash, extraction})
+//       Fonte di verità: il thread e l'estrazione LLM grezza (JSON). Serve per backup e ricostruzione.
+//   (:Entity {key, editName?, editType?, deleted?, mergedInto?})
+//       Un nodo per chiave normalizzata. Le proprietà edit* sono le correzioni manuali e
+//       sopravvivono alle importazioni; `mergedInto` rende l'entità un rinvio verso un'altra.
+//   (:Document)-[:MENTIONS {name, type, weight, description}]->(:Entity)
+//       Una menzione per occorrenza: nome, tipo e descrizione finali si ricavano per voto.
+//   (:Entity)-[:RELATES {type, doc, count, cost}]->(:Entity)
+//       Relazione affermata da un documento. Il grafo mostrato aggrega per (origine, tipo, destinazione).
+//
+// MENTIONS e RELATES sono una proiezione dei documenti, aggiornata in modo incrementale:
+// rielaborare un thread sostituisce solo la sua proiezione, nella stessa transazione.
 
-import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
-import { DATA_DIR } from './config.js';
+import { autoCommit, BUMP_REV, int, META_ID, read, writeTx } from './db.js';
 
-const GRAPH_FILE = path.join(DATA_DIR, 'graph.json');
 const STORE_VERSION = 2;
 const MAX_STORED_TEXT = 4000;
+const MAX_DESCRIPTIONS = 8;
 const STRUCTURAL_RELATIONS = new Set(['parte_di', 'attivo_in']);
+// Le relazioni strutturali (persona → canale → team) collegano quasi tutto: nel percorso più
+// breve costano di più, così vengono preferiti i legami di contenuto (lavora su, usa, cliente di…).
+const STRUCTURAL_COST = 3;
 
 export const ENTITY_TYPES = [
   'Persona', 'Progetto', 'Cliente', 'Organizzazione', 'Prodotto', 'Tecnologia',
@@ -57,9 +65,421 @@ export const hashText = (s) => crypto.createHash('sha1').update(String(s)).diges
 
 const relKey = (type) => String(type || 'collegato_a').toLowerCase().trim().replace(/\s+/g, '_').slice(0, 40) || 'collegato_a';
 const topVoted = (votes) => Object.entries(votes).sort((a, b) => b[1] - a[1])[0]?.[0];
+const httpError = (message, httpStatus) => Object.assign(new Error(message), { httpStatus });
 
 // ---------------------------------------------------------------------------
-// Persistenza
+// Proiezione di un documento (funzioni pure, senza database)
+// ---------------------------------------------------------------------------
+
+/**
+ * Menzioni e relazioni di un documento, con chiavi normalizzate ma non ancora risolte
+ * (unioni ed eliminazioni manuali si applicano dopo, con `resolveProjection`).
+ */
+export function projectDocument(doc) {
+  const mentions = [];
+  const relations = [];
+
+  const addNode = (name, type, description) => {
+    const clean = String(name || '').trim();
+    const raw = normKey(clean);
+    if (raw.length < 2) return null;
+    // Le menzioni senza tipo (estremi di relazione) pesano pochissimo nel voto sul tipo.
+    mentions.push({ raw, name: clean, type: normalizeType(type), weight: type ? 1 : 0.01, description: String(description || '').trim() });
+    return raw;
+  };
+  const addEdge = (s, t, type) => {
+    if (s && t) relations.push({ s, t, type: relKey(type) });
+  };
+
+  // Struttura dai metadati Teams (senza LLM)
+  const team = doc.team && addNode(doc.team, 'Team', 'Team Microsoft Teams');
+  const channel = doc.channel && addNode(
+    doc.team ? `${doc.team} / ${doc.channel}` : doc.channel,
+    'Canale',
+    `Canale "${doc.channel}"${doc.team ? ` del team ${doc.team}` : ''}`,
+  );
+  if (team && channel) addEdge(channel, team, 'parte_di');
+  for (const author of doc.authors || []) {
+    const person = addNode(author, 'Persona', '');
+    if (person && channel) addEdge(person, channel, 'attivo_in');
+  }
+
+  // Estrazione LLM
+  const { entities = [], relations: rels = [] } = doc.extraction || {};
+  const declared = new Set();
+  for (const e of entities) {
+    const raw = addNode(e.name, e.type, e.description);
+    if (raw) declared.add(raw);
+  }
+  for (const r of rels) {
+    const s = normKey(r.source);
+    const t = normKey(r.target);
+    addEdge(declared.has(s) ? s : addNode(r.source, null, ''), declared.has(t) ? t : addNode(r.target, null, ''), r.type);
+  }
+  return { mentions, relations };
+}
+
+/**
+ * Applica unioni ed eliminazioni. `resolution`: Map chiave grezza → { key, deleted }.
+ * Le relazioni vengono aggregate per (origine, tipo, destinazione) con il numero di occorrenze.
+ */
+export function resolveProjection({ mentions, relations }, resolution) {
+  const keyOf = (raw) => {
+    const r = resolution.get(raw) || { key: raw, deleted: false };
+    return r.deleted ? null : r.key;
+  };
+  const outMentions = [];
+  for (const { raw, ...m } of mentions) {
+    const key = keyOf(raw);
+    if (key) outMentions.push({ key, ...m });
+  }
+  const edges = new Map();
+  for (const r of relations) {
+    const s = keyOf(r.s);
+    const t = keyOf(r.t);
+    if (!s || !t || s === t) continue;
+    const id = `${s}|${r.type}|${t}`;
+    const e = edges.get(id) || { s, t, type: r.type, count: 0, cost: STRUCTURAL_RELATIONS.has(r.type) ? STRUCTURAL_COST : 1 };
+    e.count += 1;
+    edges.set(id, e);
+  }
+  return { mentions: outMentions, relations: [...edges.values()] };
+}
+
+// ---------------------------------------------------------------------------
+// Scrittura dei documenti
+// ---------------------------------------------------------------------------
+
+const ORPHAN_CLEANUP = `
+  UNWIND $keys AS k
+  MATCH (e:Entity {key: k})
+  WHERE NOT EXISTS { ()-[:MENTIONS]->(e) }
+    AND e.editName IS NULL AND e.editType IS NULL AND e.deleted IS NULL AND e.mergedInto IS NULL
+  DETACH DELETE e`;
+
+/** Rimuove la proiezione di un documento e restituisce le chiavi delle entità che menzionava. */
+async function dropProjection(tx, id) {
+  const [{ keys }] = await tx.run(`
+    OPTIONAL MATCH (d:Document {id: $id})-[m:MENTIONS]->(e:Entity)
+    WITH collect(DISTINCT e.key) AS keys, collect(m) AS ms
+    FOREACH (m IN ms | DELETE m)
+    RETURN keys`, { id });
+  await tx.run('MATCH ()-[r:RELATES {doc: $id}]->() DELETE r', { id });
+  return keys;
+}
+
+/** Scrive un documento (già completo di hash ed estrazione) e la sua proiezione. */
+async function writeDocument(tx, record) {
+  const oldKeys = await dropProjection(tx, record.id);
+  const { extraction, ...props } = record;
+  await tx.run('MERGE (d:Document {id: $id}) SET d = $props', {
+    id: record.id,
+    props: { ...props, extraction: JSON.stringify(extraction) },
+  });
+
+  const projection = projectDocument(record);
+  const raws = [...new Set(projection.mentions.map((m) => m.raw))];
+  const resolved = await tx.run(`
+    UNWIND $raws AS raw
+    OPTIONAL MATCH (e:Entity {key: raw})
+    WITH raw, coalesce(e.mergedInto, raw) AS key
+    OPTIONAL MATCH (c:Entity {key: key})
+    RETURN raw, key, c.deleted IS NOT NULL AS deleted`, { raws });
+  const { mentions, relations } = resolveProjection(projection, new Map(resolved.map((r) => [r.raw, r])));
+
+  await tx.run(`
+    MATCH (d:Document {id: $id})
+    UNWIND $mentions AS m
+    MERGE (e:Entity {key: m.key})
+    CREATE (d)-[:MENTIONS {name: m.name, type: m.type, weight: m.weight, description: m.description}]->(e)`,
+  { id: record.id, mentions });
+  await tx.run(`
+    UNWIND $relations AS r
+    MATCH (s:Entity {key: r.s}), (t:Entity {key: r.t})
+    CREATE (s)-[:RELATES {type: r.type, doc: $id, count: r.count, cost: r.cost}]->(t)`,
+  { id: record.id, relations });
+  await tx.run(ORPHAN_CLEANUP, { keys: oldKeys });
+}
+
+function toRecord(doc, extraction, hash = hashText(doc.text)) {
+  const record = {
+    id: String(doc.id),
+    title: doc.title,
+    team: doc.team,
+    channel: doc.channel,
+    authors: doc.authors || [],
+    date: doc.date,
+    url: doc.url,
+    text: String(doc.text || '').slice(0, MAX_STORED_TEXT),
+    hash,
+    extraction: {
+      entities: (extraction?.entities || []).map(({ name, type, description }) => ({ name, type, description })),
+      relations: (extraction?.relations || []).map(({ source, target, type }) => ({ source, target, type })),
+    },
+  };
+  // Neo4j non memorizza proprietà nulle.
+  for (const k of Object.keys(record)) if (record[k] == null) delete record[k];
+  return record;
+}
+
+export async function putDocument(doc, extraction) {
+  await writeTx(async (tx) => {
+    await writeDocument(tx, toRecord(doc, extraction));
+    await tx.run(BUMP_REV);
+  });
+}
+
+export async function removeDocument(id) {
+  return writeTx(async (tx) => {
+    const [{ found }] = await tx.run('OPTIONAL MATCH (d:Document {id: $id}) RETURN d IS NOT NULL AS found', { id });
+    if (!found) return false;
+    const keys = await dropProjection(tx, id);
+    await tx.run('MATCH (d:Document {id: $id}) DETACH DELETE d', { id });
+    await tx.run(ORPHAN_CLEANUP, { keys });
+    await tx.run(BUMP_REV);
+    return true;
+  });
+}
+
+/** Stato di più documenti rispetto al grafo: Map id → 'new' | 'changed' | 'unchanged'. */
+export async function documentStatuses(docs) {
+  const rows = await read(`
+    UNWIND $ids AS id
+    MATCH (d:Document {id: id})
+    RETURN d.id AS id, d.hash AS hash`, { ids: docs.map((d) => String(d.id)) });
+  const hashes = new Map(rows.map((r) => [r.id, r.hash]));
+  return new Map(docs.map((d) => {
+    const id = String(d.id);
+    if (!hashes.has(id)) return [id, 'new'];
+    const hash = hashes.get(id);
+    // I documenti migrati dal vecchio formato non hanno hash: li consideriamo invariati.
+    if (!hash) return [id, 'unchanged'];
+    return [id, hash === hashText(d.text) ? 'unchanged' : 'changed'];
+  }));
+}
+
+export async function documentStatus(doc) {
+  return (await documentStatuses([doc])).get(String(doc.id));
+}
+
+// ---------------------------------------------------------------------------
+// Lettura: grafo aggregato, con cache invalidata dalla revisione
+// ---------------------------------------------------------------------------
+
+let cache = null; // { rev, value }
+let pending = null;
+
+async function currentRev() {
+  const [row] = await read('MATCH (m:Meta {id: $id}) RETURN m.rev AS rev', { id: META_ID });
+  return row?.rev ?? 0;
+}
+
+async function loadDerived(rev) {
+  const nodeRows = await read(`
+    MATCH (e:Entity) WHERE e.deleted IS NULL AND e.mergedInto IS NULL
+    MATCH (d:Document)-[m:MENTIONS]->(e)
+    WITH e, d, m ORDER BY d.date, d.id
+    RETURN e.key AS id, e.editName AS editName, e.editType AS editType,
+           collect({name: m.name, type: m.type, weight: m.weight, description: m.description}) AS mentions,
+           collect(DISTINCT d.id) AS sources`);
+  const linkRows = await read(`
+    MATCH (s:Entity)-[r:RELATES]->(t:Entity)
+    RETURN s.key AS source, t.key AS target, r.type AS type, sum(r.count) AS weight, collect(DISTINCT r.doc) AS sources`);
+  const docRows = await read(`
+    MATCH (d:Document)
+    RETURN d {.id, .title, .team, .channel, .authors, .date, .url, .text} AS doc`);
+
+  const nodes = nodeRows.map((row) => {
+    const names = {};
+    const typeVotes = {};
+    const descriptions = [];
+    for (const m of row.mentions) {
+      names[m.name] = (names[m.name] || 0) + 1;
+      typeVotes[m.type] = (typeVotes[m.type] || 0) + m.weight;
+      if (m.description && !descriptions.includes(m.description) && descriptions.length < MAX_DESCRIPTIONS) descriptions.push(m.description);
+    }
+    const byFreq = Object.entries(names).sort((a, b) => b[1] - a[1] || b[0].length - a[0].length).map(([name]) => name);
+    const name = row.editName || byFreq[0];
+    return {
+      id: row.id,
+      name,
+      type: row.editType || topVoted(typeVotes) || 'Argomento',
+      descriptions,
+      aliases: byFreq.filter((x) => x !== name),
+      sources: row.sources,
+      edited: Boolean(row.editName || row.editType),
+    };
+  });
+
+  const links = linkRows.map((l) => ({ id: `${l.source}|${l.type}|${l.target}`, ...l }));
+  const degree = {};
+  for (const e of links) {
+    degree[e.source] = (degree[e.source] || 0) + 1;
+    degree[e.target] = (degree[e.target] || 0) + 1;
+  }
+  for (const n of nodes) n.degree = degree[n.id] || 0;
+
+  const documents = {};
+  for (const { doc } of docRows) documents[doc.id] = doc;
+
+  return {
+    rev,
+    value: {
+      nodes,
+      nodesById: new Map(nodes.map((n) => [n.id, n])),
+      links,
+      linksById: new Map(links.map((l) => [l.id, l])),
+      documents,
+    },
+  };
+}
+
+/** Grafo aggregato. In cache finché la revisione nel database non cambia. */
+export async function getDerived() {
+  const rev = await currentRev();
+  if (cache?.rev === rev) return cache.value;
+  if (!pending || pending.rev !== rev) {
+    const p = loadDerived(rev).then((c) => {
+      if (!cache || c.rev >= cache.rev) cache = c;
+      return c.value;
+    }).finally(() => {
+      if (pending === entry) pending = null;
+    });
+    const entry = { rev, promise: p };
+    pending = entry;
+  }
+  return pending.promise;
+}
+
+export async function getGraph() {
+  const { nodes, links, documents } = await getDerived();
+  return { nodes, links, documents };
+}
+
+async function requireNode(id) {
+  const node = (await getDerived()).nodesById.get(id);
+  if (!node) throw httpError('Entità non trovata', 404);
+  return node;
+}
+
+// ---------------------------------------------------------------------------
+// Esplorazione: percorso più breve e vicinato (calcolati da Neo4j)
+// ---------------------------------------------------------------------------
+
+/**
+ * Percorso di costo minimo (non orientato) fra due entità.
+ * Restituisce { nodes: [id…], links: [link…] } oppure null se non sono collegate.
+ */
+export async function shortestPath(from, to) {
+  await requireNode(from);
+  await requireNode(to);
+  if (from === to) return { nodes: [from], links: [] };
+  const [row] = await read(`
+    MATCH (a:Entity {key: $from}), (b:Entity {key: $to})
+    CALL apoc.algo.dijkstra(a, b, 'RELATES', 'cost', 1.0, 1) YIELD path
+    RETURN [n IN nodes(path) | n.key] AS nodes,
+           [r IN relationships(path) | startNode(r).key + '|' + r.type + '|' + endNode(r).key] AS links`,
+  { from, to });
+  if (!row) return null;
+  const { linksById } = await getDerived();
+  return { nodes: row.nodes, links: row.links.map((id) => linksById.get(id)).filter(Boolean) };
+}
+
+/** Entità entro `hops` salti (1–3) da `id`, inclusa `id`. */
+export async function neighborhood(id, hops) {
+  await requireNode(id);
+  const maxLevel = Math.min(3, Math.max(1, Number(hops) || 1));
+  const [row] = await read(`
+    MATCH (e:Entity {key: $id})
+    CALL apoc.path.subgraphNodes(e, {relationshipFilter: 'RELATES', maxLevel: $maxLevel}) YIELD node
+    RETURN collect(node.key) AS ids`,
+  { id, maxLevel: int(maxLevel) });
+  return row?.ids || [id];
+}
+
+// ---------------------------------------------------------------------------
+// Modifiche manuali alle entità
+// ---------------------------------------------------------------------------
+
+export async function editNode(id, { name, type }) {
+  await requireNode(id);
+  const set = {};
+  if (name !== undefined) {
+    const clean = String(name).trim();
+    if (!clean) throw httpError('Il nome non può essere vuoto', 400);
+    set.editName = clean;
+  }
+  if (type !== undefined) {
+    if (!ENTITY_TYPES.includes(type)) throw httpError('Tipo non valido', 400);
+    set.editType = type;
+  }
+  await writeTx(async (tx) => {
+    await tx.run('MATCH (e:Entity {key: $id}) SET e += $set', { id, set });
+    await tx.run(BUMP_REV);
+  });
+  return (await getDerived()).nodesById.get(id);
+}
+
+/** Unisce `fromId` in `intoId`: menzioni, relazioni e rinvii passano all'entità di destinazione. */
+export async function mergeNodes(fromId, intoId) {
+  await requireNode(fromId);
+  const into = await requireNode(intoId);
+  if (fromId === intoId) throw httpError('Non puoi unire un\'entità con sé stessa', 400);
+  await writeTx(async (tx) => {
+    await tx.run(`
+      MATCH (f:Entity {key: $from}), (i:Entity {key: $into})
+      CALL (f, i) {
+        MATCH (d)-[m:MENTIONS]->(f)
+        CREATE (d)-[m2:MENTIONS]->(i) SET m2 = properties(m)
+        DELETE m
+      }
+      CALL (f, i) {
+        MATCH (f)-[r:RELATES]->(x) WHERE x <> i
+        CREATE (i)-[r2:RELATES]->(x) SET r2 = properties(r)
+        DELETE r
+      }
+      CALL (f, i) {
+        MATCH (x)-[r:RELATES]->(f) WHERE x <> i
+        CREATE (x)-[r2:RELATES]->(i) SET r2 = properties(r)
+        DELETE r
+      }
+      CALL (f, i) {
+        // Le relazioni fra le due entità diventerebbero anelli su sé stessa.
+        MATCH (f)-[r:RELATES]-(i)
+        DELETE r
+      }
+      CALL (f) {
+        // Chi rinviava a f ora rinvia direttamente alla nuova destinazione.
+        MATCH (x:Entity {mergedInto: f.key})
+        SET x.mergedInto = $into
+      }
+      SET f.mergedInto = $into
+      REMOVE f.editName, f.editType, f.embedding, f.embeddingHash
+      // L'utente ha scelto il nome di destinazione: lo fissiamo, così le menzioni future
+      // della variante unita non lo sostituiscono per frequenza.
+      SET i.editName = coalesce(i.editName, $intoName)`,
+    { from: fromId, into: intoId, intoName: into.name });
+    await tx.run(BUMP_REV);
+  });
+  return (await getDerived()).nodesById.get(intoId);
+}
+
+/** Elimina un'entità: resterà ignorata anche nelle importazioni future. */
+export async function deleteNode(id) {
+  await requireNode(id);
+  await writeTx(async (tx) => {
+    await tx.run(`
+      MATCH (e:Entity {key: $id})
+      CALL (e) { MATCH ()-[m:MENTIONS]->(e) DELETE m }
+      CALL (e) { MATCH (e)-[r:RELATES]-() DELETE r }
+      SET e.deleted = true
+      REMOVE e.embedding, e.embeddingHash`, { id });
+    await tx.run(BUMP_REV);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Backup / ripristino / reset
 // ---------------------------------------------------------------------------
 
 function emptyStore() {
@@ -97,264 +517,80 @@ export function parseStore(raw) {
   throw new Error('Formato di backup non riconosciuto');
 }
 
-function load() {
-  try {
-    return parseStore(JSON.parse(fs.readFileSync(GRAPH_FILE, 'utf8')));
-  } catch {
-    return emptyStore();
+/** Esporta documenti e modifiche manuali nel formato di backup JSON (v2). */
+export async function exportStore() {
+  const store = emptyStore();
+  const docs = await read('MATCH (d:Document) RETURN d {.*} AS d ORDER BY d.id');
+  for (const { d } of docs) {
+    let extraction = { entities: [], relations: [] };
+    try { extraction = JSON.parse(d.extraction); } catch { /* estrazione illeggibile: vuota */ }
+    store.documents[d.id] = { ...d, hash: d.hash ?? null, extraction };
   }
-}
-
-let store = load();
-let derived = null;
-let saveTimer = null;
-
-function changed() {
-  derived = null;
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(flush, 300);
-}
-
-export function flush() {
-  clearTimeout(saveTimer);
-  fs.writeFileSync(GRAPH_FILE, JSON.stringify(store));
-}
-
-// ---------------------------------------------------------------------------
-// Costruzione del grafo derivato
-// ---------------------------------------------------------------------------
-
-function resolveKey(key) {
-  const { merges } = store.edits;
-  for (let i = 0; i < 25 && merges[key]; i++) key = merges[key];
-  return key;
-}
-
-function rebuild() {
-  const nodeEdits = store.edits.nodes;
-  const nodes = new Map();
-  const edges = new Map();
-
-  const addNode = (name, type, description, docId) => {
-    const clean = String(name || '').trim();
-    const raw = normKey(clean);
-    if (raw.length < 2) return null;
-    const key = resolveKey(raw);
-    if (nodeEdits[key]?.deleted) return null;
-    let n = nodes.get(key);
-    if (!n) {
-      n = { id: key, names: {}, typeVotes: {}, descriptions: [], sources: [] };
-      nodes.set(key, n);
-    }
-    n.names[clean] = (n.names[clean] || 0) + 1;
-    // Le menzioni senza tipo (estremi di relazione) pesano pochissimo nel voto.
-    const t = normalizeType(type);
-    n.typeVotes[t] = (n.typeVotes[t] || 0) + (type ? 1 : 0.01);
-    const desc = String(description || '').trim();
-    if (desc && !n.descriptions.includes(desc) && n.descriptions.length < 8) n.descriptions.push(desc);
-    if (docId && !n.sources.includes(docId)) n.sources.push(docId);
-    return key;
-  };
-
-  const addEdge = (s, t, type, docId) => {
-    if (!s || !t || s === t) return;
-    const rel = relKey(type);
-    const id = `${s}|${rel}|${t}`;
-    let e = edges.get(id);
-    if (!e) {
-      e = { id, source: s, target: t, type: rel, weight: 0, sources: [] };
-      edges.set(id, e);
-    }
-    e.weight += 1;
-    if (docId && !e.sources.includes(docId)) e.sources.push(docId);
-  };
-
-  for (const doc of Object.values(store.documents)) {
-    // Struttura dai metadati Teams (senza LLM)
-    const team = doc.team && addNode(doc.team, 'Team', 'Team Microsoft Teams', doc.id);
-    const channel = doc.channel && addNode(
-      doc.team ? `${doc.team} / ${doc.channel}` : doc.channel,
-      'Canale',
-      `Canale "${doc.channel}"${doc.team ? ` del team ${doc.team}` : ''}`,
-      doc.id,
-    );
-    if (team && channel) addEdge(channel, team, 'parte_di', doc.id);
-    for (const author of doc.authors || []) {
-      const person = addNode(author, 'Persona', '', doc.id);
-      if (person && channel) addEdge(person, channel, 'attivo_in', doc.id);
-    }
-
-    // Estrazione LLM
-    const { entities = [], relations = [] } = doc.extraction || {};
-    const keyOf = new Map();
-    for (const e of entities) {
-      const key = addNode(e.name, e.type, e.description, doc.id);
-      if (key) keyOf.set(normKey(e.name), key);
-    }
-    for (const r of relations) {
-      const s = keyOf.get(normKey(r.source)) || addNode(r.source, null, '', doc.id);
-      const t = keyOf.get(normKey(r.target)) || addNode(r.target, null, '', doc.id);
-      addEdge(s, t, r.type, doc.id);
-    }
+  const edits = await read(`
+    MATCH (e:Entity)
+    WHERE e.editName IS NOT NULL OR e.editType IS NOT NULL OR e.deleted IS NOT NULL OR e.mergedInto IS NOT NULL
+    RETURN e.key AS key, e.editName AS name, e.editType AS type, e.deleted AS deleted, e.mergedInto AS mergedInto`);
+  for (const e of edits) {
+    if (e.mergedInto) store.edits.merges[e.key] = e.mergedInto;
+    const edit = {};
+    if (e.name) edit.name = e.name;
+    if (e.type) edit.type = e.type;
+    if (e.deleted) edit.deleted = true;
+    if (Object.keys(edit).length) store.edits.nodes[e.key] = edit;
   }
-
-  // Nome e tipo finali: modifiche manuali, altrimenti i più frequenti.
-  const nodeList = [];
-  for (const n of nodes.values()) {
-    const edit = nodeEdits[n.id] || {};
-    const byFreq = Object.entries(n.names).sort((a, b) => b[1] - a[1] || b[0].length - a[0].length).map(([name]) => name);
-    const name = edit.name || byFreq[0];
-    nodeList.push({
-      id: n.id,
-      name,
-      type: edit.type || topVoted(n.typeVotes) || 'Argomento',
-      descriptions: n.descriptions,
-      aliases: byFreq.filter((x) => x !== name),
-      sources: n.sources,
-      edited: Boolean(edit.name || edit.type),
-    });
-  }
-
-  const links = [...edges.values()];
-  const degree = {};
-  for (const e of links) {
-    degree[e.source] = (degree[e.source] || 0) + 1;
-    degree[e.target] = (degree[e.target] || 0) + 1;
-  }
-  for (const n of nodeList) n.degree = degree[n.id] || 0;
-
-  const documents = {};
-  for (const d of Object.values(store.documents)) {
-    const { extraction, hash, ...pub } = d;
-    documents[d.id] = pub;
-  }
-
-  derived = { nodes: nodeList, nodesById: new Map(nodeList.map((n) => [n.id, n])), links, documents };
-  return derived;
-}
-
-/** Grafo derivato (cache). */
-export function getDerived() {
-  return derived || rebuild();
-}
-
-export function getGraph() {
-  const { nodes, links, documents } = getDerived();
-  return { nodes, links, documents };
-}
-
-// ---------------------------------------------------------------------------
-// Documenti
-// ---------------------------------------------------------------------------
-
-/** 'new' | 'changed' | 'unchanged' rispetto a quanto già nel grafo. */
-export function documentStatus(doc) {
-  const existing = store.documents[doc.id];
-  if (!existing) return 'new';
-  // I documenti migrati dal vecchio formato non hanno hash: li consideriamo invariati.
-  if (!existing.hash) return 'unchanged';
-  return existing.hash === hashText(doc.text) ? 'unchanged' : 'changed';
-}
-
-export function putDocument(doc, extraction) {
-  store.documents[doc.id] = {
-    id: doc.id,
-    title: doc.title,
-    team: doc.team,
-    channel: doc.channel,
-    authors: doc.authors || [],
-    date: doc.date,
-    url: doc.url,
-    text: doc.text.slice(0, MAX_STORED_TEXT),
-    hash: hashText(doc.text),
-    extraction: {
-      entities: (extraction.entities || []).map(({ name, type, description }) => ({ name, type, description })),
-      relations: (extraction.relations || []).map(({ source, target, type }) => ({ source, target, type })),
-    },
-  };
-  changed();
-}
-
-export function removeDocument(id) {
-  if (!store.documents[id]) return false;
-  delete store.documents[id];
-  changed();
-  return true;
-}
-
-// ---------------------------------------------------------------------------
-// Modifiche manuali alle entità
-// ---------------------------------------------------------------------------
-
-function requireNode(id) {
-  const node = getDerived().nodesById.get(id);
-  if (!node) {
-    const err = new Error('Entità non trovata');
-    err.httpStatus = 404;
-    throw err;
-  }
-  return node;
-}
-
-export function editNode(id, { name, type }) {
-  requireNode(id);
-  const edit = { ...store.edits.nodes[id] };
-  if (name !== undefined) {
-    const clean = String(name).trim();
-    if (!clean) throw Object.assign(new Error('Il nome non può essere vuoto'), { httpStatus: 400 });
-    edit.name = clean;
-  }
-  if (type !== undefined) {
-    if (!ENTITY_TYPES.includes(type)) throw Object.assign(new Error('Tipo non valido'), { httpStatus: 400 });
-    edit.type = type;
-  }
-  store.edits.nodes[id] = edit;
-  changed();
-  return getDerived().nodesById.get(id);
-}
-
-/** Unisce `fromId` in `intoId`: relazioni, fonti e descrizioni vengono combinate. */
-export function mergeNodes(fromId, intoId) {
-  requireNode(fromId);
-  const into = requireNode(intoId);
-  const target = resolveKey(intoId);
-  if (resolveKey(fromId) === target) throw Object.assign(new Error('Non puoi unire un\'entità con sé stessa'), { httpStatus: 400 });
-  store.edits.merges[fromId] = target;
-  delete store.edits.nodes[fromId];
-  // L'utente ha scelto il nome di destinazione: lo fissiamo, così le menzioni future
-  // della variante unita non lo sostituiscono per frequenza.
-  store.edits.nodes[target] = { name: into.name, ...store.edits.nodes[target] };
-  changed();
-  return getDerived().nodesById.get(target);
-}
-
-/** Elimina un'entità: resterà ignorata anche nelle importazioni future. */
-export function deleteNode(id) {
-  requireNode(id);
-  store.edits.nodes[id] = { ...store.edits.nodes[id], deleted: true };
-  changed();
-}
-
-// ---------------------------------------------------------------------------
-// Backup / ripristino / reset
-// ---------------------------------------------------------------------------
-
-export function exportStore() {
   return store;
 }
 
-export function importStore(raw) {
-  store = parseStore(raw);
-  changed();
-  flush();
-  return Object.keys(store.documents).length;
+const IMPORT_BATCH = 100;
+
+/** Sostituisce l'intero grafo con il contenuto di un backup. Restituisce il numero di documenti. */
+export async function importStore(raw) {
+  const store = parseStore(raw);
+  await clearGraph();
+
+  // Le catene di unioni (a → b → c) diventano rinvii diretti (a → c).
+  const { merges, nodes } = store.edits;
+  const resolve = (key) => {
+    for (let i = 0; i < 25 && merges[key]; i++) key = merges[key];
+    return key;
+  };
+  const edits = new Map();
+  for (const [key, e] of Object.entries(nodes)) {
+    edits.set(key, { key, editName: e.name || null, editType: e.type || null, deleted: e.deleted ? true : null, mergedInto: null });
+  }
+  for (const key of Object.keys(merges)) {
+    const target = resolve(key);
+    if (target === key) continue;
+    edits.set(key, { ...(edits.get(key) || { key, editName: null, editType: null, deleted: null }), mergedInto: target });
+  }
+  await writeTx(async (tx) => {
+    await tx.run(`
+      UNWIND $edits AS x
+      MERGE (e:Entity {key: x.key})
+      SET e.editName = x.editName, e.editType = x.editType, e.deleted = x.deleted, e.mergedInto = x.mergedInto`,
+    { edits: [...edits.values()] });
+  });
+
+  const docs = Object.values(store.documents);
+  for (let i = 0; i < docs.length; i += IMPORT_BATCH) {
+    const batch = docs.slice(i, i + IMPORT_BATCH);
+    await writeTx(async (tx) => {
+      for (const d of batch) await writeDocument(tx, toRecord(d, d.extraction, d.hash ?? null));
+    });
+  }
+  await writeTx((tx) => tx.run(BUMP_REV));
+  return docs.length;
 }
 
-export function clearGraph() {
-  store = emptyStore();
-  changed();
+/** Svuota il grafo: documenti, entità e modifiche manuali. Configurazione e metadati restano. */
+export async function clearGraph() {
+  await autoCommit(`
+    MATCH (n) WHERE n:Document OR n:Entity
+    CALL (n) { DETACH DELETE n } IN TRANSACTIONS OF 5000 ROWS`);
+  await writeTx((tx) => tx.run(BUMP_REV));
 }
 
-export function stats() {
-  return { documents: Object.keys(store.documents).length };
+export async function stats() {
+  const [row] = await read('MATCH (d:Document) RETURN count(d) AS documents');
+  return { documents: row.documents };
 }

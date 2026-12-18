@@ -1,10 +1,15 @@
-import fs from 'node:fs';
+// Configurazione dell'applicazione.
+//
+// Le impostazioni modificabili dall'interfaccia sono salvate in Neo4j (nodo :Meta), così più
+// istanze del server condividono la stessa configurazione e il server non ha stato su disco.
+// I segreti NON vengono mai salvati: si leggono solo dalle variabili d'ambiente
+// (LLM_API_KEY, TEAMS_CLIENT_SECRET), tipicamente da .env o da un secret manager.
+
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { META_ID, read, write } from './db.js';
 
 export const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
-export const DATA_DIR = process.env.ENGBRAIN_DATA_DIR || path.join(SERVER_DIR, 'data');
-const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 
 const DEFAULTS = {
   llm: {
@@ -13,7 +18,6 @@ const DEFAULTS = {
     provider: 'ollama',
     baseUrl: 'http://localhost:11434',
     model: '',
-    apiKey: '',
     temperature: 0.1,
     timeoutSec: 300,
     jsonMode: true,
@@ -31,11 +35,8 @@ const DEFAULTS = {
   teams: {
     tenantId: '',
     clientId: '',
-    clientSecret: '',
   },
 };
-
-fs.mkdirSync(DATA_DIR, { recursive: true });
 
 function merge(base, override) {
   const out = { ...base };
@@ -45,24 +46,54 @@ function merge(base, override) {
   return out;
 }
 
-export function loadConfig() {
+/** Rimuove segreti e campi di sola lettura prima di salvare. */
+export function stripSecrets(cfg) {
+  const out = structuredClone(cfg || {});
+  if (out.llm) {
+    delete out.llm.apiKey;
+    delete out.llm.hasApiKey;
+    delete out.llm.clearApiKey;
+  }
+  if (out.teams) {
+    delete out.teams.clientSecret;
+    delete out.teams.hasClientSecret;
+  }
+  delete out.secretsFromEnv;
+  delete out.entityTypes;
+  return out;
+}
+
+function withEnvSecrets(cfg) {
+  cfg.llm.apiKey = process.env.LLM_API_KEY || '';
+  cfg.teams.clientSecret = process.env.TEAMS_CLIENT_SECRET || '';
+  return cfg;
+}
+
+async function loadStored() {
+  const [row] = await read('MATCH (m:Meta {id: $id}) RETURN m.config AS config', { id: META_ID });
   try {
-    return merge(DEFAULTS, JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')));
+    return stripSecrets(JSON.parse(row?.config || '{}'));
   } catch {
-    return structuredClone(DEFAULTS);
+    return {};
   }
 }
 
-export function saveConfig(patch) {
-  const next = merge(loadConfig(), patch);
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(next, null, 2));
-  return next;
+/** Configurazione completa, segreti compresi (solo per l'uso lato server). */
+export async function loadConfig() {
+  return withEnvSecrets(merge(DEFAULTS, await loadStored()));
+}
+
+export async function saveConfig(patch) {
+  const next = merge(await loadStored(), stripSecrets(patch));
+  await write('MERGE (m:Meta {id: $id}) SET m.config = $config', { id: META_ID, config: JSON.stringify(next) });
+  return withEnvSecrets(merge(DEFAULTS, next));
 }
 
 /** Config senza segreti, da restituire al browser. */
-export function publicConfig(cfg = loadConfig()) {
+export function publicConfig(cfg) {
   return {
     ...cfg,
+    secretsFromEnv: true,
     llm: { ...cfg.llm, apiKey: '', hasApiKey: Boolean(cfg.llm.apiKey) },
     teams: { ...cfg.teams, clientSecret: '', hasClientSecret: Boolean(cfg.teams.clientSecret) },
   };

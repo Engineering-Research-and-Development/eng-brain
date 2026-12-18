@@ -1,28 +1,13 @@
-// Indice semantico delle entità: un vettore per nodo, calcolato dal server LLM configurato.
+// Indice semantico delle entità: un vettore per nodo, calcolato dal server LLM configurato e
+// salvato su Neo4j (proprietà `embedding` di :Entity) con un indice vettoriale nativo.
 // Viene aggiornato in modo incrementale (solo i nodi il cui testo è cambiato).
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { DATA_DIR } from './config.js';
+import { autoCommit, int, META_ID, read, write } from './db.js';
 import { embed } from './llm.js';
 import { getDerived, hashText } from './graphStore.js';
 
-const FILE = path.join(DATA_DIR, 'embeddings.json');
+const INDEX = 'entity_embedding';
 const BATCH = 32;
-
-let index = load();
-
-function load() {
-  try {
-    return JSON.parse(fs.readFileSync(FILE, 'utf8'));
-  } catch {
-    return { model: null, items: {} };
-  }
-}
-
-function save() {
-  fs.writeFileSync(FILE, JSON.stringify(index));
-}
 
 export function nodeText(n) {
   return [
@@ -36,10 +21,48 @@ export function isEnabled(config) {
   return Boolean(config.embeddings?.enabled && config.embeddings?.model);
 }
 
-export function indexStatus(config) {
-  const { nodes } = getDerived();
-  const sameModel = index.model === config.embeddings?.model;
-  const indexed = sameModel ? nodes.filter((n) => index.items[n.id]?.h === hashText(nodeText(n))).length : 0;
+async function meta() {
+  const [row] = await read(
+    'MATCH (m:Meta {id: $id}) RETURN m.embeddingModel AS model, m.embeddingDims AS dims',
+    { id: META_ID },
+  );
+  return row || { model: null, dims: null };
+}
+
+async function storedHashes() {
+  const rows = await read('MATCH (e:Entity) WHERE e.embeddingHash IS NOT NULL RETURN e.key AS id, e.embeddingHash AS h');
+  return new Map(rows.map((r) => [r.id, r.h]));
+}
+
+/** Cancella indice e vettori; l'indice verrà ricreato per `model` al primo aggiornamento. */
+async function resetIndex(model) {
+  await autoCommit(`DROP INDEX ${INDEX} IF EXISTS`);
+  await autoCommit(`
+    MATCH (e:Entity) WHERE e.embedding IS NOT NULL OR e.embeddingHash IS NOT NULL
+    CALL (e) { REMOVE e.embedding, e.embeddingHash } IN TRANSACTIONS OF 5000 ROWS`);
+  await write('MERGE (m:Meta {id: $id}) SET m.embeddingModel = $model REMOVE m.embeddingDims', { id: META_ID, model });
+}
+
+async function ensureIndex(dims) {
+  const { dims: current } = await meta();
+  if (current === dims) return;
+  if (current) await autoCommit(`DROP INDEX ${INDEX} IF EXISTS`);
+  const n = Math.trunc(Number(dims));
+  if (!(n > 0 && n <= 4096)) throw new Error(`Dimensione dei vettori non valida: ${dims}`);
+  await autoCommit(`
+    CREATE VECTOR INDEX ${INDEX} IF NOT EXISTS FOR (e:Entity) ON (e.embedding)
+    OPTIONS { indexConfig: { \`vector.dimensions\`: ${n}, \`vector.similarity_function\`: 'cosine' } }`);
+  await write('MERGE (m:Meta {id: $id}) SET m.embeddingDims = $dims', { id: META_ID, dims: int(n) });
+}
+
+export async function indexStatus(config) {
+  const { nodes } = await getDerived();
+  const { model } = await meta();
+  let indexed = 0;
+  if (model === config.embeddings?.model) {
+    const hashes = await storedHashes();
+    indexed = nodes.filter((n) => hashes.get(n.id) === hashText(nodeText(n))).length;
+  }
   return { enabled: isEnabled(config), model: config.embeddings?.model, indexed, total: nodes.length };
 }
 
@@ -47,52 +70,55 @@ export function indexStatus(config) {
 export async function updateIndex(config, { log = () => {}, isCancelled = () => false } = {}) {
   if (!isEnabled(config)) return;
   const model = config.embeddings.model;
-  if (index.model !== model) index = { model, items: {} };
-  const { nodes } = getDerived();
+  if ((await meta()).model !== model) await resetIndex(model);
+
+  // Rimuove i vettori di entità eliminate, unite o non più citate.
+  await write(`
+    MATCH (e:Entity) WHERE e.embedding IS NOT NULL
+      AND (e.deleted IS NOT NULL OR e.mergedInto IS NOT NULL OR NOT EXISTS { ()-[:MENTIONS]->(e) })
+    REMOVE e.embedding, e.embeddingHash`);
+
+  const { nodes } = await getDerived();
+  const hashes = await storedHashes();
   const todo = nodes
     .map((n) => ({ id: n.id, text: nodeText(n) }))
-    .filter((x) => index.items[x.id]?.h !== hashText(x.text));
-
-  // Rimuove i vettori di nodi che non esistono più.
-  const alive = new Set(nodes.map((n) => n.id));
-  for (const id of Object.keys(index.items)) if (!alive.has(id)) delete index.items[id];
+    .map((x) => ({ ...x, h: hashText(x.text) }))
+    .filter((x) => hashes.get(x.id) !== x.h);
 
   log(`Indice semantico: ${todo.length} entità da indicizzare con ${model}`);
   for (let i = 0; i < todo.length && !isCancelled(); i += BATCH) {
     const batch = todo.slice(i, i + BATCH);
     const vectors = await embed(config.llm, model, batch.map((x) => x.text));
-    batch.forEach((x, j) => {
-      if (vectors[j]) index.items[x.id] = { h: hashText(x.text), v: vectors[j] };
-    });
-    save();
+    const items = batch
+      .map((x, j) => ({ id: x.id, h: x.h, v: vectors[j] }))
+      .filter((x) => Array.isArray(x.v) && x.v.length);
+    if (!items.length) continue;
+    await ensureIndex(items[0].v.length);
+    await write(`
+      UNWIND $items AS x
+      MATCH (e:Entity {key: x.id})
+      CALL db.create.setNodeVectorProperty(e, 'embedding', x.v)
+      SET e.embeddingHash = x.h`, { items });
   }
-  save();
 }
 
-function cosine(a, b) {
-  let dot = 0;
-  let na = 0;
-  let nb = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    na += a[i] * a[i];
-    nb += b[i] * b[i];
-  }
-  return dot / (Math.sqrt(na) * Math.sqrt(nb) || 1);
-}
-
-/** Entità più simili alla domanda: [{ id, score }] in ordine decrescente. */
+/** Entità più simili alla domanda: [{ id, score }] con score = similarità coseno, decrescente. */
 export async function semanticSearch(config, query, k = 8) {
-  if (!isEnabled(config) || index.model !== config.embeddings.model) return [];
+  if (!isEnabled(config)) return [];
+  const { model, dims } = await meta();
+  if (model !== config.embeddings.model || !dims) return [];
   const [q] = await embed(config.llm, config.embeddings.model, [query]);
-  if (!q) return [];
-  return Object.entries(index.items)
-    .map(([id, item]) => ({ id, score: cosine(q, item.v) }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, k);
+  if (!q || q.length !== dims) return [];
+  const rows = await read(`
+    CALL db.index.vector.queryNodes($index, $candidates, $q) YIELD node, score
+    WHERE node.deleted IS NULL AND node.mergedInto IS NULL
+    RETURN node.key AS id, score
+    ORDER BY score DESC
+    LIMIT $k`, { index: INDEX, candidates: int(k * 3), q, k: int(k) });
+  // Neo4j normalizza la similarità coseno in [0, 1] come (1 + cos) / 2: torniamo al coseno.
+  return rows.map((r) => ({ id: r.id, score: 2 * r.score - 1 }));
 }
 
-export function clearIndex() {
-  index = { model: null, items: {} };
-  save();
+export async function clearIndex() {
+  await resetIndex(null);
 }

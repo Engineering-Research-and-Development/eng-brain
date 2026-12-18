@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { loadConfig } from './config.js';
 import { extractFromDocument } from './extract.js';
-import { documentStatus, putDocument } from './graphStore.js';
+import { documentStatuses, putDocument } from './graphStore.js';
 import { isEnabled, updateIndex } from './embeddings.js';
 
 const jobs = new Map();
@@ -58,10 +58,11 @@ export function startIngestJob(label, loadDocs) {
   (async () => {
     try {
       const docs = await loadDocs(log);
-      const config = loadConfig();
+      const config = await loadConfig();
+      const statuses = await documentStatuses(docs);
       const todo = [];
       for (const d of docs) {
-        const status = documentStatus(d);
+        const status = statuses.get(String(d.id));
         if (status === 'unchanged') job.skipped++;
         else {
           if (status === 'changed') job.updated++;
@@ -81,7 +82,7 @@ export function startIngestJob(label, loadDocs) {
           const t0 = Date.now();
           try {
             const extraction = await extractFromDocument(doc, config);
-            putDocument(doc, extraction);
+            await putDocument(doc, extraction);
             log(`✓ ${doc.title} — ${extraction.entities.length} entità, ${extraction.relations.length} relazioni (${((Date.now() - t0) / 1000).toFixed(1)}s)`);
           } catch (err) {
             job.failed++;

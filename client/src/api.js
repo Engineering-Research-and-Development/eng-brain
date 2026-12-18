@@ -16,6 +16,8 @@ export const api = {
   testLlm: (llm) => call('POST', '/api/llm/test', llm),
   getGraph: () => call('GET', '/api/graph'),
   clearGraph: () => call('DELETE', '/api/graph'),
+  shortestPath: (from, to) => call('GET', `/api/graph/path?${new URLSearchParams({ from, to })}`),
+  neighborhood: (id, hops) => call('GET', `/api/graph/neighborhood/${encodeURIComponent(id)}?hops=${hops}`),
   ingestSample: () => call('POST', '/api/ingest/sample'),
   ingestFiles: (files) => call('POST', '/api/ingest/files', { files }),
   ingestTeams: (opts) => call('POST', '/api/ingest/teams', opts),
